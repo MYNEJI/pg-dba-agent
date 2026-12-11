@@ -115,6 +115,9 @@ Every `make` target must also be documented in the README as a plain `docker com
 
 ## How to work with me
 
+- Reply to me in Russian in chat (plans, explanations, reports, questions). Everything in
+  the repository stays in English: code, comments, commit messages, docs, README, tool
+  descriptions, the agent's system prompt.
 - For any task bigger than one file: propose a short plan first and wait for my OK.
 - If a requirement is ambiguous or looks wrong, ask. Do not guess silently.
 - Never edit `docs/agent-log.md`. You may suggest an entry in chat.
