@@ -1,0 +1,14 @@
+# secrets
+.env
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# eval output (latest.* is committed on purpose in phase 4)
+evals/results/*
+!evals/results/latest.json
+!evals/results/latest.md

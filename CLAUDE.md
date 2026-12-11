@@ -35,14 +35,30 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
 ## Safety rules (non-negotiable)
 
 1. The MCP server connects only as role `agent_ro`: member of `pg_monitor`, SELECT on app
-   schemas, `default_transaction_read_only = on`, `statement_timeout = 5s`, `lock_timeout = 1s`.
-   The superuser is never used by the MCP server or the agent.
+   schemas except PII columns, no write privileges anywhere, `CONNECTION LIMIT 10`. The
+   superuser is never used by the MCP server or the agent.
+   PII columns (`shop.customers.full_name/email/phone`, `shop.events.payload`) are excluded
+   with column-level grants, so their sample values do not appear in `pg_stats`.
+   Consequence, intentional: `explain_query` cannot plan a query that touches a PII column
+   (plain EXPLAIN needs SELECT on every column it references). A new `shop` table gets no
+   automatic grant: review it for PII and grant columns by hand.
+   The guarantees are: (a) `agent_ro` has no write privileges, (b) no tool accepts arbitrary
+   SQL, (c) `explain_query` validates its input with the Postgres parser (`pglast`).
+   The settings `default_transaction_read_only = on`, `statement_timeout = 5s`,
+   `lock_timeout = 1s`, `idle_in_transaction_session_timeout = 10s` are guardrails against
+   mistakes in our own tools, not a barrier against a hostile session: any session can
+   `SET` them. They are set on the role and again by the MCP server for every session,
+   which also forces a read-only transaction.
 2. No tool accepts arbitrary SQL. Every tool runs a fixed query. Values go through psycopg
    parameters, identifiers through `psycopg.sql.Identifier`. Never build SQL with f-strings
    from user or model input.
 3. `explain_query` runs plain `EXPLAIN (FORMAT JSON)`, never `ANALYZE`. It accepts exactly
    one SELECT statement and rejects everything else: multiple statements, DML, DDL,
    data-modifying CTEs (`WITH x AS (DELETE ...) SELECT ...`), `SELECT ... INTO`, `FOR UPDATE`.
+   Its tool description tells the model that queries touching PII columns are denied, lists
+   the columns it may use for `shop.customers` and `shop.events`, and says to name columns
+   explicitly, never `SELECT *`, so the model does not waste turns on permission errors.
+   A test checks that the listed columns match `agent_ro`'s column grants in `03_roles.sql`.
 4. The agent recommends fixes (`CREATE INDEX CONCURRENTLY ...`, `pg_terminate_backend(...)`,
    `REVOKE ...`) but never executes them. There is no write tool. Recommended SQL is
    labelled "run manually after review".
@@ -50,7 +66,11 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
    `telemetry.agent_runs`. Grafana reads with its own read-only role.
 6. Tool output is truncated (row count and characters) before it goes to the model.
 7. Secrets come only from env (`.env`, never committed). The Postgres port is bound to
-   `127.0.0.1`.
+   `127.0.0.1`. Passwords in `.env` use letters and digits only, no special characters
+   (they are embedded in connection URLs).
+8. No MCP tool reads application tables (`shop.*`). Tools read only system catalogs and
+   statistics views (plus `kb.runbooks` for `search_runbooks`). Reading `shop.events` could
+   prune dead tuples and change the P3 numbers.
 
 ## Conventions
 
@@ -76,6 +96,14 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
 
 Every `make` target must also be documented in the README as a plain `docker compose` /
 `uv run` command, because Windows users may not have `make`.
+
+## Dev machine
+
+- Windows 11 + Docker Desktop.
+- `make` is not installed: use the plain commands from the README.
+- A local Postgres occupies port 5432, so the compose Postgres is on host port 55432
+  (`PG_HOST_PORT`).
+- `python` on PATH is the Microsoft Store stub: always use `uv run` (`uv run python ...`).
 
 ## Definition of done (every task)
 

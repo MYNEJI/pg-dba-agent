@@ -1,0 +1,47 @@
+name: pg-dba-agent
+
+services:
+  postgres:
+    image: postgres:16
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Read by db/init/03_roles.sql with \getenv.
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:?set APP_USER_PASSWORD in .env}
+      AGENT_RO_PASSWORD: ${AGENT_RO_PASSWORD:?set AGENT_RO_PASSWORD in .env}
+      TELEMETRY_WRITER_PASSWORD: ${TELEMETRY_WRITER_PASSWORD:?set TELEMETRY_WRITER_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Over TCP on purpose: during first-start init the server listens on the Unix
+      # socket only, so a socket check would report "ready" before the data is loaded.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 150
+      start_period: 10s
+
+  chaos:
+    build:
+      context: .
+      dockerfile: chaos/Dockerfile
+    environment:
+      CHAOS_DATABASE_URL: postgresql://app_user:${APP_USER_PASSWORD}@postgres:5432/shop
+      CHAOS_SLOW_QUERY_INTERVAL_S: "2"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
