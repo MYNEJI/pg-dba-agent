@@ -1,0 +1,96 @@
+# CLAUDE.md — pg-dba-agent
+
+## What this project is
+
+An AI assistant for PostgreSQL DBAs. A user asks a question in natural language
+("why are queries on orders slow?", "who can read table customers?"). An agent
+investigates the live database through a read-only MCP server and answers with
+evidence from the database (numbers, plans, grants) plus a recommended fix taken
+from a runbook. The agent never changes the database.
+
+This is a portfolio project. Correctness, safety and a reproducible one-command
+setup matter more than the number of features.
+
+## Architecture
+
+| Path | Purpose |
+|---|---|
+| `db/init/` | SQL the postgres image runs on first start: schema and data, seeded problems, roles |
+| `chaos/` | Small Python service that creates live problems (a blocking transaction, a repeated slow query) |
+| `mcp_server/` | MCP server (Python `mcp` SDK, FastMCP, stdio). The only component that reads Postgres for the agent |
+| `agent/` | CLI agent: Anthropic Python SDK tool-calling loop, connects to the MCP server as an MCP client, logs every run to `telemetry.agent_runs` |
+| `runbooks/` | 12 markdown runbooks, loaded into `kb.runbooks` and searched with Postgres full-text search |
+| `evals/` | Question dataset (YAML) and a runner that scores answers and reports accuracy, latency, tokens, cost |
+| `grafana/` | Provisioned datasource and dashboard over `telemetry.agent_runs` (stretch goal) |
+| `docs/problems.md` | Answer key: every seeded problem, how to detect it, the expected fix |
+| `docs/agent-log.md` | My log of agent mistakes. **Written by me only** |
+
+Docker Compose services: `postgres`, `chaos`, `app` (agent + MCP server in one image), `grafana` (stretch).
+
+## Tech stack
+
+Python 3.12, uv, `mcp` (FastMCP), `anthropic`, `psycopg` 3, `pydantic`, `pytest`, `ruff`,
+Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
+
+## Safety rules (non-negotiable)
+
+1. The MCP server connects only as role `agent_ro`: member of `pg_monitor`, SELECT on app
+   schemas, `default_transaction_read_only = on`, `statement_timeout = 5s`, `lock_timeout = 1s`.
+   The superuser is never used by the MCP server or the agent.
+2. No tool accepts arbitrary SQL. Every tool runs a fixed query. Values go through psycopg
+   parameters, identifiers through `psycopg.sql.Identifier`. Never build SQL with f-strings
+   from user or model input.
+3. `explain_query` runs plain `EXPLAIN (FORMAT JSON)`, never `ANALYZE`. It accepts exactly
+   one SELECT statement and rejects everything else: multiple statements, DML, DDL,
+   data-modifying CTEs (`WITH x AS (DELETE ...) SELECT ...`), `SELECT ... INTO`, `FOR UPDATE`.
+4. The agent recommends fixes (`CREATE INDEX CONCURRENTLY ...`, `pg_terminate_backend(...)`,
+   `REVOKE ...`) but never executes them. There is no write tool. Recommended SQL is
+   labelled "run manually after review".
+5. Telemetry is written by a separate role `telemetry_writer` that can only INSERT into
+   `telemetry.agent_runs`. Grafana reads with its own read-only role.
+6. Tool output is truncated (row count and characters) before it goes to the model.
+7. Secrets come only from env (`.env`, never committed). The Postgres port is bound to
+   `127.0.0.1`.
+
+## Conventions
+
+- English for code, comments, commits and docs.
+- Type hints everywhere. Pydantic models for tool outputs and eval cases.
+- Small functions, no premature abstraction. Do not add a dependency without saying why.
+- Conventional commits: `feat:`, `fix:`, `test:`, `docs:`, `chore:`.
+- Model name and prices come from env/config (`ANTHROPIC_MODEL`, `PRICE_INPUT_PER_MTOK`,
+  `PRICE_OUTPUT_PER_MTOK`), never hard-coded in logic.
+- Files use LF line endings (`.gitattributes`: `* text=auto eol=lf`). The project must work
+  on Linux and on Windows 11 with WSL2.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `make demo` | `docker compose up -d --build`, wait until healthy |
+| `make reset` | `docker compose down -v` then `make demo` (fresh, identical database) |
+| `make test` | `uv run pytest` |
+| `make lint` | `uv run ruff check . && uv run ruff format --check .` |
+| `make ask Q="..."` | Run the agent once |
+| `make eval` | Run the eval suite, write `evals/results/latest.json` and `latest.md` |
+
+Every `make` target must also be documented in the README as a plain `docker compose` /
+`uv run` command, because Windows users may not have `make`.
+
+## Definition of done (every task)
+
+- `make lint` and `make test` pass.
+- New behaviour has a test. MCP tools are tested against the real seeded database
+  (the compose `postgres` service), not mocks.
+- You ran it and showed me the real output. "It should work" is not done.
+- You list what you did NOT do, what you are unsure about, and any shortcuts you took.
+
+## How to work with me
+
+- For any task bigger than one file: propose a short plan first and wait for my OK.
+- If a requirement is ambiguous or looks wrong, ask. Do not guess silently.
+- Never edit `docs/agent-log.md`. You may suggest an entry in chat.
+- Never weaken a safety rule or edit a test/eval case just to make it pass. If a rule
+  blocks you, stop and tell me.
+- Never fabricate results, numbers or eval scores. Every number in docs must come from
+  a real run.
