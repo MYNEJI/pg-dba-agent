@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pg-dba": {
+      "command": "uv",
+      "args": ["run", "--env-file", ".env", "python", "-m", "mcp_server"]
+    }
+  }
+}

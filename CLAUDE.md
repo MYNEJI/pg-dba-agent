@@ -17,7 +17,7 @@ setup matter more than the number of features.
 |---|---|
 | `db/init/` | SQL the postgres image runs on first start: schema and data, seeded problems, roles |
 | `chaos/` | Small Python service that creates live problems (a blocking transaction, a repeated slow query) |
-| `mcp_server/` | MCP server (Python `mcp` SDK, FastMCP, stdio). The only component that reads Postgres for the agent |
+| `mcp_server/` | MCP server (Python `mcp` SDK 2.x `MCPServer`, formerly FastMCP; stdio). The only component that reads Postgres for the agent |
 | `agent/` | CLI agent: Anthropic Python SDK tool-calling loop, connects to the MCP server as an MCP client, logs every run to `telemetry.agent_runs` |
 | `runbooks/` | 12 markdown runbooks, loaded into `kb.runbooks` and searched with Postgres full-text search |
 | `evals/` | Question dataset (YAML) and a runner that scores answers and reports accuracy, latency, tokens, cost |
@@ -29,7 +29,7 @@ Docker Compose services: `postgres`, `chaos`, `app` (agent + MCP server in one i
 
 ## Tech stack
 
-Python 3.12, uv, `mcp` (FastMCP), `anthropic`, `psycopg` 3, `pydantic`, `pytest`, `ruff`,
+Python 3.12, uv, `mcp` 2.x (`MCPServer`, the renamed FastMCP), `pglast` (pinned), `anthropic`, `psycopg` 3, `pydantic`, `pytest`, `ruff`,
 Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
 
 ## Safety rules (non-negotiable)
@@ -43,7 +43,8 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
    (plain EXPLAIN needs SELECT on every column it references). A new `shop` table gets no
    automatic grant: review it for PII and grant columns by hand.
    The guarantees are: (a) `agent_ro` has no write privileges, (b) no tool accepts arbitrary
-   SQL, (c) `explain_query` validates its input with the Postgres parser (`pglast`).
+   SQL (`explain_query` is the one deliberate, validated exception, rule 2), (c)
+   `explain_query` validates its input with the Postgres parser (`pglast`).
    The settings `default_transaction_read_only = on`, `statement_timeout = 5s`,
    `lock_timeout = 1s`, `idle_in_transaction_session_timeout = 10s` are guardrails against
    mistakes in our own tools, not a barrier against a hostile session: any session can
@@ -52,6 +53,18 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
 2. No tool accepts arbitrary SQL. Every tool runs a fixed query. Values go through psycopg
    parameters, identifiers through `psycopg.sql.Identifier`. Never build SQL with f-strings
    from user or model input.
+   The one deliberate exception is `explain_query`, which takes model-written SQL. It is
+   allowed only through these layers, all required: (1) `pglast` parses the text; exactly one
+   statement, a plain `SelectStmt`, and nowhere in the tree another statement type,
+   `INTO` or a locking clause (rule 3); (2) the validated tree is re-serialized, and only
+   that text, prefixed with `EXPLAIN (FORMAT JSON)`, is sent: comments, semicolons and
+   anything else from the model's text never reach Postgres (a test records the statement
+   actually sent); (3) plain EXPLAIN plans without executing, so functions in the query
+   (`pg_terminate_backend`, `set_config`) do not run; tests prove this with positive
+   controls, and there is deliberately no function denylist; (4) it runs as `agent_ro` in a
+   read-only transaction with timeouts, so even a parser bug cannot write. `pglast` is
+   pinned to an exact version because this rule depends on it. No other tool may accept
+   SQL text.
 3. `explain_query` runs plain `EXPLAIN (FORMAT JSON)`, never `ANALYZE`. It accepts exactly
    one SELECT statement and rejects everything else: multiple statements, DML, DDL,
    data-modifying CTEs (`WITH x AS (DELETE ...) SELECT ...`), `SELECT ... INTO`, `FOR UPDATE`.

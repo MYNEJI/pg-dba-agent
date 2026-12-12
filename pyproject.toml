@@ -5,6 +5,8 @@ description = "AI assistant for PostgreSQL DBAs that investigates a live databas
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "mcp>=2,<3",  # 2.x: FastMCP is called MCPServer
+    "pglast==8.9",  # exact: explain_query safety depends on this parser
     "psycopg[binary]>=3.2",
 ]
 
