@@ -41,7 +41,24 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      # Not a runtime need of chaos: it makes `docker compose up --wait` (make demo) return
+      # only after the one-shot kb-loader has finished, so runbooks are always loaded.
+      kb-loader:
+        condition: service_completed_successfully
     restart: unless-stopped
+
+  # One-shot: loads runbooks/*.md into kb.runbooks (idempotent) and exits 0.
+  kb-loader:
+    build:
+      context: .
+      dockerfile: chaos/Dockerfile
+    command: ["/app/.venv/bin/python", "-m", "kb.load_runbooks"]
+    environment:
+      APP_DATABASE_URL: postgresql://app_user:${APP_USER_PASSWORD}@postgres:5432/shop
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
 volumes:
   pgdata:

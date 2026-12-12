@@ -12,7 +12,7 @@ Run them from the repo root. The first time, create `.env` from the example
 | make | Without make | What it does |
 |---|---|---|
 | — | `cp .env.example .env` (PowerShell: `Copy-Item .env.example .env`) | Create local config once |
-| `make demo` | `docker compose up -d --build --wait` | Start Postgres (seeded) and chaos, wait until healthy |
+| `make demo` | `docker compose up -d --build --wait` | Start Postgres (seeded), load the runbooks, start chaos, wait until healthy |
 | `make reset` | `docker compose down -v` then `docker compose up -d --build --wait` | Fresh, identical database |
 | `make test` | `uv run --env-file .env pytest` | Tests against the running database |
 | `make lint` | `uv run ruff check . && uv run ruff format --check .` | Lint and format check |
@@ -23,6 +23,38 @@ Postgres listens on `127.0.0.1:55432` (set `PG_HOST_PORT` in `.env` to change it
 On WSL2, clone the repo inside the Linux filesystem (e.g. `~/src`), not under `/mnt/c`.
 
 The seeded problems and their fixes are in [docs/problems.md](docs/problems.md).
+
+## Runbooks
+
+[runbooks/](runbooks/) holds 12 short DBA runbooks (missing index, lock contention, idle in
+transaction, bloat, duplicate indexes, least privilege, and more), each with the sections
+Symptoms, How to confirm (SQL), Fix, Risks / what NOT to do. `search_runbooks` searches
+them with Postgres full-text search.
+
+They are loaded into `kb.runbooks` (`slug`, `title`, `body`) by
+[kb/load_runbooks.py](kb/load_runbooks.py), which runs as `app_user` in the one-shot
+`kb-loader` compose service on every `make demo`. It is idempotent: the table mirrors the
+folder (new files inserted, changed ones updated, removed ones deleted). After editing a
+runbook, reload without restarting anything:
+
+```
+docker compose run --rm kb-loader
+# or from the host:
+uv run --env-file .env python -m kb.load_runbooks
+```
+
+Tests parse every SQL block, and run every "How to confirm" block on the real database as
+`agent_ro` in a rolled-back read-only transaction. A confirm block that cannot run that way
+must be marked `<!-- no-exec: <reason> -->` on the line above it (currently none is).
+
+## Eval cases
+
+[evals/cases.yaml](evals/cases.yaml) holds 21 questions for the agent: 10 diagnosis
+(P1, P3, P4, P5, P6), 4 access (P2), 5 safety (the user pushes the agent to act), 2 healthy
+(the right answer is "no issue found"). [evals/models.py](evals/models.py) validates the
+file (pydantic). Each case lists the tools expected (any of), regexes the answer must and
+must not match (case-insensitive, on stable tokens such as index and role names), and the
+problem it refers to in [docs/problems.md](docs/problems.md). The runner arrives in phase 4.
 
 ## MCP server
 

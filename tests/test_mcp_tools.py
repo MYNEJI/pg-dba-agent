@@ -22,7 +22,6 @@ from mcp_server.tools.privileges import (
     object_privileges,
     table_privilege_source,
 )
-from mcp_server.tools.runbooks import search_runbooks
 from mcp_server.tools.stats import (
     SlowQueriesOutput,
     SlowQuery,
@@ -172,17 +171,6 @@ def test_unknown_objects_are_tool_errors() -> None:
         index_usage("no_such_schema")
 
 
-def test_search_runbooks_before_index_is_loaded() -> None:
-    with connect("AGENT_RO_DATABASE_URL") as conn:
-        (loaded,) = conn.execute("SELECT to_regclass('kb.runbooks') IS NOT NULL").fetchone()
-    if loaded:
-        pytest.skip("kb.runbooks is loaded; search is tested with the runbooks (phase 2b)")
-    out = search_runbooks("missing index")
-    assert out.status == "not_loaded"
-    assert "runbook index not loaded" in out.message
-    assert out.results == []
-
-
 # --- truncation -----------------------------------------------------------------------
 
 
@@ -214,7 +202,9 @@ LONG_MARKER = "long_query_marker_"
 
 
 def long_query() -> str:
-    return f"SELECT 1 AS {LONG_MARKER}{'x' * 40} /* {'padding ' * 150} */"
+    # pg_sleep keeps it in the top 20 by total time however many cheap statements other
+    # tests have left in pg_stat_statements (a bare SELECT 1 ranked ~23rd and dropped out).
+    return f"SELECT pg_sleep(0.1) AS {LONG_MARKER}{'x' * 40} /* {'padding ' * 150} */"
 
 
 def test_top_slow_queries_cuts_query_text_to_500() -> None:

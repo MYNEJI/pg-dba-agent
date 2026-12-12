@@ -1,3 +1,5 @@
+# Small image for the psycopg-only helper services: `chaos` (live problems) and
+# `kb-loader` (loads runbooks/ into kb.runbooks once at startup). Same image, different command.
 # Build context is the repo root (see docker-compose.yml) so the lock file is shared.
 FROM python:3.12-slim
 
@@ -11,6 +13,8 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --only-group chaos
 
 COPY chaos/run.py chaos/run.py
+COPY kb/ kb/
+COPY runbooks/ runbooks/
 
 RUN useradd --create-home chaos
 USER chaos

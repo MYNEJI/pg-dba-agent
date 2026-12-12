@@ -35,6 +35,14 @@ def agent_ro() -> Iterator[psycopg.Connection]:
 
 
 @pytest.fixture
+def app_user() -> Iterator[psycopg.Connection]:
+    """Owner of the shop and kb schemas (chaos, runbook loader). Tests that write through it
+    must roll back."""
+    with connect("APP_DATABASE_URL") as conn:
+        yield conn
+
+
+@pytest.fixture
 def telemetry_writer() -> Iterator[psycopg.Connection]:
     with connect("TELEMETRY_DATABASE_URL") as conn:
         yield conn

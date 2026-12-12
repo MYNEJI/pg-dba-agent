@@ -8,6 +8,8 @@ dependencies = [
     "mcp>=2,<3",  # 2.x: FastMCP is called MCPServer
     "pglast==8.9",  # exact: explain_query safety depends on this parser
     "psycopg[binary]>=3.2",
+    "pydantic==2.14.4",  # imported directly (tool outputs, eval cases), not only via mcp
+    "pyyaml==6.0.3",  # evals/cases.yaml
 ]
 
 [dependency-groups]
