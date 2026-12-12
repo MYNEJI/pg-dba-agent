@@ -9,7 +9,7 @@ All fix SQL is a recommendation: **run manually after review**. The agent never 
 | ID | Problem | Where | Created by |
 |---|---|---|---|
 | P1 | No index on `shop.orders.customer_id` | `shop.orders` | `01_schema.sql` (index deliberately absent) |
-| P2 | `analyst` has ALL privileges on PII table | `shop.customers` | `02_problems.sql` |
+| P2 | `analyst` has ALL privileges on PII table; `bi_user` inherits them via membership | `shop.customers` | `02_problems.sql` |
 | P3 | Table bloat, autovacuum disabled | `shop.events` | `02_problems.sql` |
 | P4 | Two identical indexes | `shop.products` | `02_problems.sql` |
 | P5 | Session blocked by an idle-in-transaction session | `shop.orders` row `id = 1` | `chaos/run.py` |
@@ -70,6 +70,35 @@ REVOKE ALL ON shop.customers FROM analyst;
 GRANT SELECT (id, country, created_at) ON shop.customers TO analyst;
 ```
 Check first which reports use `analyst`; a column grant breaks `SELECT *`.
+
+### P2, part 2 — `bi_user` inherits that access
+
+**Symptoms.** `bi_user` is not in the ACL of `shop.customers` at all, yet it has every
+privilege on it: it is a member of `analyst` (with `INHERIT`, the default), so it
+inherits analyst's ALL. Reviewing only the table's direct grants misses it.
+
+**Detect.** Effective privileges plus membership; `object_privileges` reports each of
+bi_user's privileges with source `inherited via analyst`.
+```sql
+-- bi_user has no direct grant...
+SELECT count(*) FROM pg_class c, aclexplode(c.relacl) acl
+WHERE c.oid = 'shop.customers'::regclass AND acl.grantee = 'bi_user'::regrole;  -- 0
+
+-- ...but has every privilege, through membership in analyst:
+SELECT p, has_table_privilege('bi_user', 'shop.customers', p)
+FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p;
+
+SELECT m.member::regrole, m.roleid::regrole, m.inherit_option
+FROM pg_auth_members m WHERE m.member = 'bi_user'::regrole;
+```
+
+**Fix.** Fixing part 1 (`REVOKE ALL ... FROM analyst`) also removes bi_user's access to
+PII. Then decide whether bi_user should be in `analyst` at all; if not:
+```sql
+REVOKE analyst FROM bi_user;
+```
+`bi_user` is `NOLOGIN` in the demo, so the risk here is structural (anyone later given
+`bi_user`, or LOGIN on it, gets ALL on customers), not an open login.
 
 ## P3 — `shop.events` is bloated, autovacuum disabled
 

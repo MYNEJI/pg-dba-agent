@@ -40,7 +40,7 @@ class ColumnAclEntry(AclEntry):
 
 class Privilege(BaseModel):
     privilege: str
-    source: str  # superuser | owner | direct grant | PUBLIC | via <role path> | ...
+    source: str  # superuser | owner | direct grant | PUBLIC | inherited via <role path> | ...
 
 
 class ColumnPrivilege(Privilege):
@@ -130,7 +130,7 @@ def table_privilege_source(
     """Why `role` has `privilege` on the table (it is known to have it)."""
 
     def via(path: list[int]) -> str:
-        return "via membership in " + " -> ".join(acl.names.get(oid, str(oid)) for oid in path)
+        return "inherited via " + " -> ".join(acl.names.get(oid, str(oid)) for oid in path)
 
     if role.is_superuser:
         return "superuser"
@@ -162,7 +162,7 @@ def column_privilege_source(
         return "PUBLIC"
     for parent, path in ancestors:
         if parent == grantee:
-            return "via membership in " + " -> ".join(names.get(o, str(o)) for o in path)
+            return "inherited via " + " -> ".join(names.get(o, str(o)) for o in path)
     return None
 
 
@@ -246,9 +246,9 @@ def object_privileges(schema: str, table: str) -> ObjectPrivilegesOutput:
     Lists the raw table ACL and column-level ACL (grantee, privilege, grantor), then every
     role with an effective privilege: SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/
     TRIGGER on the table, column-level privileges, and the source of each (superuser,
-    owner, direct grant, via membership in another role, PUBLIC). Use it for "who can
-    read/change table X?" and to spot over-privileged roles (for example ALL on a table
-    with personal data).
+    owner, direct grant, "inherited via <role>" through role membership, PUBLIC). Use it
+    for "who can read/change table X?" and to spot over-privileged roles (for example ALL
+    on a table with personal data), including roles that get access only by membership.
     """
     with tool_connection() as conn:
         return collect_object_privileges(conn, schema, table)

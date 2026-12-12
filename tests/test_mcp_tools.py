@@ -133,9 +133,19 @@ def test_object_privileges_reports_privileges_not_granted_to_the_role_itself() -
     assert [(p.privilege, p.source) for p in agent_ro.table_privileges] == [("SELECT", "PUBLIC")]
 
 
-def test_privilege_source_through_role_membership() -> None:
-    """The seeded database has no role that gets table privileges through membership, and
-    agent_ro cannot create one, so the membership path is checked on synthetic facts.
+def test_object_privileges_reports_bi_user_inherited_via_analyst() -> None:
+    """P2 part 2: bi_user has no grant on shop.customers, only membership in analyst."""
+    out = object_privileges("shop", "customers")
+    assert "bi_user" not in {e.grantee for e in out.table_acl}, "no direct grant expected"
+    bi_user = next(r for r in out.roles if r.role == "bi_user")
+    assert {(p.privilege, p.source) for p in bi_user.table_privileges} == {
+        (p, "inherited via analyst") for p in TABLE_PRIVILEGES
+    }
+    assert not bi_user.can_login
+
+
+def test_privilege_source_through_role_membership_chain() -> None:
+    """A two-hop chain on synthetic facts (the seed has only one hop, bi_user -> analyst).
     Roles: reporter (10) -> analysts (11) -> readers (12, has SELECT); owner is 1."""
     names = {1: "owner", 10: "reporter", 11: "analysts", 12: "readers", 0: "PUBLIC"}
     edges = {10: [11], 11: [12]}
@@ -144,11 +154,11 @@ def test_privilege_source_through_role_membership() -> None:
     reporter = RoleFacts(10, "reporter", is_superuser=False)
 
     assert table_privilege_source(reporter, "SELECT", ancestors, acl) == (
-        "via membership in analysts -> readers"
+        "inherited via analysts -> readers"
     )
     assert table_privilege_source(reporter, "REFERENCES", ancestors, acl) == "PUBLIC"
     assert column_privilege_source(10, 12, ancestors, names) == (
-        "via membership in analysts -> readers"
+        "inherited via analysts -> readers"
     )
     assert column_privilege_source(10, 99, ancestors, names) is None
 

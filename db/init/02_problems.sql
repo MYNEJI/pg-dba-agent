@@ -16,6 +16,13 @@ CREATE ROLE analyst NOLOGIN;
 GRANT USAGE ON SCHEMA shop TO analyst;
 GRANT ALL ON shop.customers TO analyst;
 
+-- P2, inherited access: bi_user has no grant of its own on shop.customers, but as a
+-- member of analyst (INHERIT, the default) it gets all of analyst's privileges.
+-- information_schema and a look at the table ACL alone miss it.
+-- NOLOGIN: the demo only needs the role to exist; no password means no way in.
+CREATE ROLE bi_user NOLOGIN;
+GRANT analyst TO bi_user;
+
 -- P3: shop.events is bloated. Autovacuum is disabled on the table, then a batch job
 -- updates every row, leaving one dead tuple per live tuple that nothing will clean up.
 ALTER TABLE shop.events SET (autovacuum_enabled = false);
