@@ -1,5 +1,7 @@
 # pg-dba-agent
 
+[![ci](https://github.com/MYNEJI/pg-dba-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MYNEJI/pg-dba-agent/actions/workflows/ci.yml)
+
 An AI assistant for PostgreSQL DBAs that investigates a live database through a read-only
 MCP server. Work in progress; the full README comes in a later phase.
 

@@ -1,0 +1,81 @@
+# Lint, tests against the real seeded database, and a secret scan of the app image.
+# No secrets: the database passwords are generated per run by scripts/ci-env.sh and the
+# Anthropic API key is empty (the live test is deselected by pytest addopts).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install Python and dependencies
+        run: uv sync --frozen
+      - name: make lint
+        run: make lint
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: pg-dba-agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install Python and dependencies
+        run: uv sync --frozen
+      - name: Generate a throwaway .env (passwords masked, never uploaded)
+        run: bash scripts/ci-env.sh
+      - name: make demo (build, start, wait until healthy)
+        run: make demo
+      - name: Wait until the seeded problems are observable (P1-P6)
+        run: uv run --env-file .env python -m evals preflight --wait 180
+      - name: make test
+        run: make test
+      - name: Compose state and logs (on failure)
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --no-color --timestamps
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: pg-dba-agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate a throwaway .env (passwords masked, never uploaded)
+        run: bash scripts/ci-env.sh
+      - name: Build the app image
+        run: docker compose --profile app build app
+      - name: Check that no secret from .env is in the image
+        run: bash scripts/check-image-secrets.sh pg-dba-agent-app
