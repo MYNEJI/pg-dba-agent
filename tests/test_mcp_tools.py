@@ -124,6 +124,45 @@ def test_object_privileges_reports_column_level_grants() -> None:
     assert {c.column for c in agent_ro.column_privileges} == {"id", "country", "created_at"}
 
 
+def test_object_privileges_lists_all_columns_of_customers() -> None:
+    """Every column with its type, including the PII ones agent_ro cannot read, so the
+    model can tell which columns a table-level grant exposes."""
+    out = object_privileges("shop", "customers")
+    columns = {c.name: c.type for c in out.columns}
+    assert {"email", "phone", "full_name"} <= columns.keys()
+    assert {"id", "country", "created_at"} <= columns.keys()
+    assert all(columns.values())  # format_type, e.g. "text", "bigint"
+    assert out.columns_truncated is False
+
+
+def test_object_privileges_columns_carry_no_data() -> None:
+    with connect("APP_DATABASE_URL") as app:
+        row = app.execute(
+            "SELECT full_name, email, phone FROM shop.customers ORDER BY id LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    text = object_privileges("shop", "customers").model_dump_json()
+    for value in row:
+        assert value not in text
+
+
+def test_object_privileges_column_list_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mcp_server.tools.privileges as privileges
+
+    monkeypatch.setattr(privileges, "MAX_COLUMNS", 3)
+    out = object_privileges("shop", "customers")
+    assert len(out.columns) == 3 and out.columns_truncated and out.truncated
+    assert any("columns: showing 3 of" in n for n in out.notes)
+
+
+def test_object_privileges_still_refuses_what_it_refused() -> None:
+    """Only tables, views, matviews and foreign tables: an index or an unknown name is
+    refused as before."""
+    for schema, name in [("shop", "no_such_table"), ("shop", "products_sku_idx")]:
+        with pytest.raises(ToolError, match="does not exist"):
+            object_privileges(schema, name)
+
+
 def test_object_privileges_reports_privileges_not_granted_to_the_role_itself() -> None:
     """Effective privileges come from has_table_privilege, so they include grants the role
     did not receive directly: here SELECT on pg_class, granted to PUBLIC."""

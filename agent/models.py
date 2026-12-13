@@ -17,6 +17,10 @@ class ToolCall(BaseModel):
     duration_ms: int
     is_error: bool = False
     truncated: bool = False  # the tool cut its output (rows or characters)
+    # What the model received, redacted and cut to TOOL_OUTPUT_KEEP_CHARS, for failure
+    # analysis. Excluded from every default dump (telemetry, --json, latest.json); only the
+    # eval runner's timestamped result file includes it, explicitly.
+    output: str | None = Field(default=None, exclude=True)
 
 
 class Usage(BaseModel):

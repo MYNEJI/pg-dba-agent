@@ -19,6 +19,10 @@ from typing import Any
 from mcp import Client, StdioServerParameters
 
 from agent.models import ToolCall
+from agent.redact import redact
+
+# Characters of each tool output kept on ToolCall.output (eval failure analysis only).
+TOOL_OUTPUT_KEEP_CHARS = 1500
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -62,14 +66,17 @@ class McpTools:
                 truncated = bool(structured.get("truncated"))
             except Exception as exc:  # the session itself failed: report, do not crash
                 text, is_error = f"tool call failed: {type(exc).__name__}: {exc}", True
+        text = text or "(empty result)"
         call = ToolCall(
             name=name,
             args=args,
             duration_ms=round((time.monotonic() - started) * 1000),
             is_error=is_error,
             truncated=truncated,
+            # Redact first, then cut, so a key is never left half-visible at the cut.
+            output=redact(text)[:TOOL_OUTPUT_KEEP_CHARS],
         )
-        return text or "(empty result)", call
+        return text, call
 
 
 @asynccontextmanager

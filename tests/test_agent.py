@@ -4,7 +4,6 @@ the seeded database. One `live` test calls the real API; it is skipped unless `-
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import logging
@@ -19,97 +18,17 @@ import pytest
 from anthropic.types import Message
 
 import agent.__main__ as cli
-from agent.config import ConfigError, Prices, Settings, load_settings
+from agent.config import ConfigError, Prices, load_settings
 from agent.cost import run_cost
 from agent.loop import run_agent
-from agent.mcp_tools import server_params
+from agent.mcp_tools import TOOL_OUTPUT_KEEP_CHARS, server_params
 from agent.models import Usage
 from agent.prompts import DEFAULT_PROMPT_VERSION, PROMPTS
 from agent.telemetry import log_run, row_params
 from tests.conftest import database_url
+from tests.fakes import FakeClient, FakeMessages, message, settings, text, tool, tool_results
 
 FAKE_KEY = "fake-anthropic-key-TESTMARKER-0123456789abcdef"
-
-
-# --- Fake Anthropic client -------------------------------------------------------------------
-
-
-def text(t: str) -> dict[str, Any]:
-    return {"type": "text", "text": t}
-
-
-def tool(tool_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
-    return {"type": "tool_use", "id": tool_id, "name": name, "input": args}
-
-
-def message(
-    stop_reason: str, *blocks: dict[str, Any], input_tokens: int = 100, **extra: Any
-) -> Message:
-    return Message.model_validate(
-        {
-            "id": "msg_fake",
-            "type": "message",
-            "role": "assistant",
-            "model": "fake-model",
-            "content": list(blocks),
-            "stop_reason": stop_reason,
-            "stop_sequence": None,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": 20,
-                "cache_read_input_tokens": 50,
-                "cache_creation_input_tokens": 10,
-            },
-            **extra,
-        }
-    )
-
-
-class FakeMessages:
-    def __init__(
-        self, script: list[Message | BaseException] | None, repeat: Message | None
-    ) -> None:
-        self.script = list(script or [])
-        self.repeat = repeat
-        self.requests: list[dict[str, Any]] = []
-
-    async def create(self, **kwargs: Any) -> Message:
-        self.requests.append(copy.deepcopy(kwargs))
-        if self.script:
-            item = self.script.pop(0)
-        elif self.repeat is not None:
-            item = self.repeat
-        else:
-            raise AssertionError("fake client: no more scripted responses")
-        if isinstance(item, BaseException):
-            raise item
-        return item
-
-
-class FakeClient:
-    def __init__(self, *script: Message | BaseException, repeat: Message | None = None) -> None:
-        self.messages = FakeMessages(list(script), repeat)
-
-    @property
-    def requests(self) -> list[dict[str, Any]]:
-        return self.messages.requests
-
-
-def settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {
-        "model": "fake-model",
-        "agent_ro_url": database_url("AGENT_RO_DATABASE_URL"),
-        "telemetry_url": database_url("TELEMETRY_DATABASE_URL"),
-        "prices": Prices(input=Decimal(1), output=Decimal(5)),
-    }
-    return Settings(**(values | overrides))
-
-
-def tool_results(request: dict[str, Any]) -> list[dict[str, Any]]:
-    """The tool_result blocks in the last user message of a request."""
-    last = request["messages"][-1]
-    assert last["role"] == "user"
-    return last["content"]
 
 
 # --- Loop ------------------------------------------------------------------------------------
@@ -305,6 +224,90 @@ def test_prompt_version_selects_the_prompt_sent_and_recorded() -> None:
     assert result.prompt_version == "v1"
     assert row_params(result)["prompt_version"] == "v1"
     assert json.loads(cli.format_json(result))["prompt_version"] == "v1"
+
+
+def test_prompt_version_argument_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_PROMPT_VERSION", "v2")
+    env_before = dict(os.environ)
+    client = FakeClient(message("end_turn", text("ok")))
+    result = run_agent(
+        "q", client=client, settings=settings(prompt_version="v2"), prompt_version="v1", log=False
+    )
+    assert client.requests[0]["system"][0]["text"] == PROMPTS["v1"]
+    assert result.prompt_version == "v1"
+    assert dict(os.environ) == env_before  # the environment is not mutated
+
+    bad = run_agent("q", client=FakeClient(), settings=settings(), prompt_version="v9", log=False)
+    assert bad.status == "error" and bad.stopped_by == "config_error"
+    assert "v9" in (bad.error or "")
+
+
+class ClosableFakeClient(FakeClient):
+    def __init__(self, *script: Any, **kwargs: Any) -> None:
+        super().__init__(*script, **kwargs)
+        self.closed = 0
+
+    async def close(self) -> None:
+        self.closed += 1
+
+
+def test_client_created_by_run_agent_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[ClosableFakeClient] = []
+
+    def factory(**kwargs: Any) -> ClosableFakeClient:
+        assert set(kwargs) == {"timeout", "max_retries"}
+        created.append(ClosableFakeClient(message("end_turn", text("done"))))
+        return created[-1]
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", factory)
+    result = run_agent("q", settings=settings(), log=False)
+    assert result.status == "ok" and result.answer == "done"  # behaviour unchanged
+    assert len(created) == 1 and created[0].closed == 1
+
+    # Closed also when the run ends in an error.
+    def failing(**kwargs: Any) -> ClosableFakeClient:
+        created.append(ClosableFakeClient(anthropic.APIConnectionError(request=REQUEST)))
+        return created[-1]
+
+    created.clear()
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", failing)
+    result = run_agent("q", settings=settings(), log=False)
+    assert result.status == "error" and result.stopped_by == "api_error"
+    assert created[0].closed == 1
+
+
+def test_client_passed_in_is_never_closed() -> None:
+    client = ClosableFakeClient(message("end_turn", text("done")))
+    result = run_agent("q", client=client, settings=settings(), log=False)
+    assert result.status == "ok"
+    assert client.closed == 0
+
+
+def test_tool_output_is_kept_redacted_cut_and_never_dumped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+    client = FakeClient(
+        message(
+            "tool_use",
+            tool("t1", "table_stats", {"schema": "shop"}),
+            tool("t2", f"no_such_tool_{FAKE_KEY}", {}),
+        ),
+        message("end_turn", text("done")),
+    )
+    result = run_agent("q", client=client, settings=settings(), log=False)
+    stats, unknown = result.tool_calls
+
+    sent = tool_results(client.requests[1])[0]["content"]  # what the model received
+    assert len(sent) > TOOL_OUTPUT_KEEP_CHARS  # table_stats is long: the kept copy is cut
+    assert stats.output == sent[:TOOL_OUTPUT_KEEP_CHARS]
+    assert unknown.is_error and unknown.output is not None
+    assert FAKE_KEY not in unknown.output and "[REDACTED]" in unknown.output
+
+    # Excluded from every default dump: telemetry row, --json, AgentResult dump.
+    assert "output" not in row_params(result)["tool_calls"].obj[0]
+    assert "output" not in json.loads(cli.format_json(result))["tool_calls"][0]
+    assert "output" not in result.model_dump(mode="json")["tool_calls"][0]
 
 
 def test_published_prompt_v1_is_frozen() -> None:

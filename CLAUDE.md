@@ -105,7 +105,8 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
 | `make test` | `uv run pytest` |
 | `make lint` | `uv run ruff check . && uv run ruff format --check .` |
 | `make ask Q="..."` | Run the agent once |
-| `make eval` | Run the eval suite, write `evals/results/latest.json` and `latest.md` |
+| `make eval` | Run the eval suite. Every run writes timestamped files to `evals/results/` (ignored by git); only a complete run (no `--case`/`--category` filter, not interrupted, preflight passed, not `--dry-run`) also writes the tracked `evals/results/latest.json` and `latest.md` |
+| `make eval-compare` | The eval suite on prompt v1 and v2, `--repeat 3`, with per-case deltas |
 
 Every `make` target must also be documented in the README as a plain `docker compose` /
 `uv run` command, because Windows users may not have `make`.

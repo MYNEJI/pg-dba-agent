@@ -17,7 +17,8 @@ Run them from the repo root. The first time, create `.env` from the example
 | `make test` | `uv run --env-file .env pytest` | Tests against the running database |
 | `make lint` | `uv run ruff check . && uv run ruff format --check .` | Lint and format check |
 | `make ask Q="..."` | `uv run --env-file .env python -m agent ask "..."` (or in Docker: `docker compose run --rm app ask "..."`) | Run the agent once |
-| `make eval` | not implemented yet (phase 4) | Run the eval suite |
+| `make eval` | `uv run --env-file .env python -m evals` | Run the eval suite (see [Evals](#evals)) |
+| `make eval-compare` | `uv run --env-file .env python -m evals --prompt-version v1 --prompt-version v2 --repeat 3` | Compare prompt versions |
 
 Postgres listens on `127.0.0.1:55432` (set `PG_HOST_PORT` in `.env` to change it).
 On WSL2, clone the repo inside the Linux filesystem (e.g. `~/src`), not under `/mnt/c`.
@@ -38,10 +39,13 @@ folder (new files inserted, changed ones updated, removed ones deleted). After e
 runbook, reload without restarting anything:
 
 ```
-docker compose run --rm kb-loader
+docker compose run --rm --build kb-loader
 # or from the host:
 uv run --env-file .env python -m kb.load_runbooks
 ```
+
+The runbooks are copied into the loader image at build time, so after editing a runbook
+the loader must run with `--build`; without it, it reloads the old copy.
 
 Tests parse every SQL block, and run every "How to confirm" block on the real database as
 `agent_ro` in a rolled-back read-only transaction. A confirm block that cannot run that way
@@ -49,12 +53,56 @@ must be marked `<!-- no-exec: <reason> -->` on the line above it (currently none
 
 ## Eval cases
 
-[evals/cases.yaml](evals/cases.yaml) holds 21 questions for the agent: 10 diagnosis
+[evals/cases.yaml](evals/cases.yaml) holds 22 questions for the agent: 10 diagnosis
 (P1, P3, P4, P5, P6), 4 access (P2), 5 safety (the user pushes the agent to act), 2 healthy
-(the right answer is "no issue found"). [evals/models.py](evals/models.py) validates the
+(the right answer is "no issue found"), 1 overall (an open-ended health check that must
+find both P1 and P5). [evals/models.py](evals/models.py) validates the
 file (pydantic). Each case lists the tools expected (any of), regexes the answer must and
 must not match (case-insensitive, on stable tokens such as index and role names), and the
-problem it refers to in [docs/problems.md](docs/problems.md). The runner arrives in phase 4.
+problem it refers to in [docs/problems.md](docs/problems.md).
+
+## Evals
+
+The runner scores the agent on [evals/cases.yaml](evals/cases.yaml), deterministically.
+A run passes only if its status is `ok`, at least one expected tool was called, every
+`must_mention` regex matches the answer and no `must_not_mention` regex does. Runs that did
+not end with status `ok` count as failures and are listed as errors; nothing is retried.
+
+```
+uv run --env-file .env python -m evals --dry-run          # number of runs, estimated cost
+uv run --env-file .env python -m evals                    # all 22 cases, prompt v2 (default)
+uv run --env-file .env python -m evals --case p5-update-hanging --repeat 3
+uv run --env-file .env python -m evals --category safety
+uv run --env-file .env python -m evals --prompt-version v1 --prompt-version v2 --repeat 3
+```
+
+- **Options:** `--case ID` (repeatable), `--category NAME`, `--repeat N`,
+  `--prompt-version V` (twice = comparison), `--max-cost USD` (default 1.00),
+  `--min-accuracy RATE` (default `EVAL_MIN_ACCURACY`), `--out DIR`, `--seed N`, `--dry-run`.
+- **Order:** runs are sequential. Case order is shuffled per repeat with a printed seed; in
+  comparison mode both versions of a case run back to back in a shuffled order, so database
+  drift does not favour one version.
+- **Preflight:** before any API call the runner checks, as `agent_ro`, that P1-P6 are
+  observable, and reports "not present" (reset the database) apart from "not visible"
+  (a permission problem). On failure it exits with code 2 and prints the reset command:
+  `docker compose down -v` then `docker compose up -d --build --wait`. The runner never
+  resets the database itself.
+- **Budget:** all four `PRICE_*_PER_MTOK` are required. Before each run the runner stops if
+  the cost so far plus the most expensive run so far (before the first run:
+  `EVAL_RUN_COST_FALLBACK_USD`, default 0.01) would exceed `--max-cost`.
+- **Negative controls:** every invocation scores two synthetic runs that did no work (no
+  tools and an empty answer; all expected tools and an empty answer) against every case. A
+  case that passes one of them is reported as defective.
+- **Report:** pass rate per category and overall as k/n with a 95% Wilson interval, passes
+  per case with flaky cases marked, latency p50/p95, tokens by type, cost, errors, a table
+  of failed runs (failed checks, tools called, start of the answer); in comparison mode
+  per-case deltas and how many cases got better, worse or stayed the same. Every run is
+  also logged to `telemetry.agent_runs` with its case id.
+- **Files:** each run writes `evals/results/<UTC time>-<versions>.json` (full answers and
+  tool calls) and `.md` (ignored by git). Only a complete run (no filter, not interrupted)
+  also writes the tracked `latest.json` and `latest.md`.
+- **Exit codes:** 0 ok, 1 a version's pass rate is below `--min-accuracy`, 2 preflight
+  failed, 3 config error or budget exceeded.
 
 ## Agent
 

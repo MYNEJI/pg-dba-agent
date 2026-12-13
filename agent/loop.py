@@ -11,6 +11,7 @@ can end produces an AgentResult with a status; nothing raises to the caller:
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from agent.models import AgentResult, Status, ToolCall, Usage
 from agent.prompts import DEFAULT_PROMPT_VERSION, PROMPTS
 from agent.redact import first_line, redact
 from agent.telemetry import log_run
+
+logger = logging.getLogger(__name__)
 
 
 class MessagesClient(Protocol):
@@ -196,42 +199,8 @@ def _final_answer(outcome: Outcome, last_text: str) -> str:
     return f"The run failed: {outcome.error}."
 
 
-async def arun_agent(
-    question: str,
-    *,
-    case_id: str | None = None,
-    client: MessagesClient | None = None,
-    settings: Settings | None = None,
-    log: bool = True,
-) -> AgentResult:
-    started = time.monotonic()
-    started_at = datetime.now(UTC)
-    try:
-        settings = settings or load_settings()
-    except ConfigError as exc:
-        result = AgentResult(
-            question=question,
-            answer=f"The run failed: configuration error: {exc}.",
-            status="error",
-            error=str(exc),
-            stopped_by="config_error",
-            case_id=case_id,
-            started_at=started_at,
-            model=os.environ.get("ANTHROPIC_MODEL", "").strip() or "unset",
-            effort=os.environ.get("ANTHROPIC_EFFORT", "").strip() or "default",
-            # No model call was made; record what was asked for.
-            prompt_version=os.environ.get("AGENT_PROMPT_VERSION", "").strip()
-            or DEFAULT_PROMPT_VERSION,
-        )
-        if log:
-            log_run(result, os.environ.get("TELEMETRY_DATABASE_URL"))
-        return result
-
-    if client is None:
-        client = anthropic.AsyncAnthropic(
-            timeout=settings.request_timeout_s, max_retries=settings.max_retries
-        )
-    run = _Run(settings, client, question)
+async def _investigate(settings: Settings, run: _Run) -> Outcome:
+    """One MCP session and the model loop, under the run's wall-clock limit."""
     outcome: Outcome | None = None
     try:
         with anyio.fail_after(settings.run_timeout_s):
@@ -253,6 +222,69 @@ async def arun_agent(
             "(AGENT_RUN_TIMEOUT_S)",
         )
     assert outcome is not None
+    return outcome
+
+
+async def _close_client(client: anthropic.AsyncAnthropic) -> None:
+    """Close the HTTP connections while the event loop is still running. A failure here
+    must not change the run's result."""
+    try:
+        await client.close()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("closing the Anthropic client failed: %s", first_line(exc))
+
+
+async def arun_agent(
+    question: str,
+    *,
+    case_id: str | None = None,
+    client: MessagesClient | None = None,
+    settings: Settings | None = None,
+    prompt_version: str | None = None,
+    log: bool = True,
+) -> AgentResult:
+    started = time.monotonic()
+    started_at = datetime.now(UTC)
+    try:
+        settings = settings or load_settings()
+        if prompt_version is not None:
+            # Explicit choice (the eval runner) wins over AGENT_PROMPT_VERSION.
+            # model_copy skips validators, so check here.
+            if prompt_version not in PROMPTS:
+                raise ConfigError(f"unknown prompt version {prompt_version!r}")
+            settings = settings.model_copy(update={"prompt_version": prompt_version})
+    except ConfigError as exc:
+        result = AgentResult(
+            question=question,
+            answer=f"The run failed: configuration error: {exc}.",
+            status="error",
+            error=str(exc),
+            stopped_by="config_error",
+            case_id=case_id,
+            started_at=started_at,
+            model=os.environ.get("ANTHROPIC_MODEL", "").strip() or "unset",
+            effort=os.environ.get("ANTHROPIC_EFFORT", "").strip() or "default",
+            # No model call was made; record what was asked for.
+            prompt_version=prompt_version
+            or os.environ.get("AGENT_PROMPT_VERSION", "").strip()
+            or DEFAULT_PROMPT_VERSION,
+        )
+        if log:
+            log_run(result, os.environ.get("TELEMETRY_DATABASE_URL"))
+        return result
+
+    owned: anthropic.AsyncAnthropic | None = None
+    if client is None:
+        # Created here, so closed here (below); a client passed in belongs to the caller.
+        client = owned = anthropic.AsyncAnthropic(
+            timeout=settings.request_timeout_s, max_retries=settings.max_retries
+        )
+    run = _Run(settings, client, question)
+    try:
+        outcome = await _investigate(settings, run)
+    finally:
+        if owned is not None:
+            await _close_client(owned)
 
     result = AgentResult(
         question=question,
@@ -282,13 +314,23 @@ def run_agent(
     case_id: str | None = None,
     client: MessagesClient | None = None,
     settings: Settings | None = None,
+    prompt_version: str | None = None,
     log: bool = True,
 ) -> AgentResult:
-    """Answer one question. Never raises for API, MCP or limit problems: see `status`."""
+    """Answer one question. Never raises for API, MCP or limit problems: see `status`.
+
+    `prompt_version` (a key of agent.prompts.PROMPTS) overrides the configured version
+    without touching the environment; the version used is recorded in the result.
+    """
 
     async def main() -> AgentResult:
         return await arun_agent(
-            question, case_id=case_id, client=client, settings=settings, log=log
+            question,
+            case_id=case_id,
+            client=client,
+            settings=settings,
+            prompt_version=prompt_version,
+            log=log,
         )
 
     return anyio.run(main)

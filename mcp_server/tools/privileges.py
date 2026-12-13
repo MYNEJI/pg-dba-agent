@@ -17,6 +17,8 @@ from pydantic import BaseModel
 from mcp_server.db import tool_connection
 from mcp_server.truncate import MAX_ROWS, ToolOutput, fit_to_size, note_row_limit
 
+# Column list in the output: names and types only, at most this many.
+MAX_COLUMNS = 100
 # PostgreSQL 16 table privileges.
 TABLE_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
 PUBLIC_OID = 0
@@ -56,9 +58,16 @@ class RolePrivileges(BaseModel):
     column_privileges: list[ColumnPrivilege]
 
 
+class Column(BaseModel):
+    name: str
+    type: str
+
+
 class ObjectPrivilegesOutput(ToolOutput):
     table: str
     owner: str
+    columns: list[Column]  # every column of the table (catalog only, no data)
+    columns_truncated: bool = False
     table_acl: list[AclEntry]
     column_acl: list[ColumnAclEntry]
     roles: list[RolePrivileges]
@@ -85,6 +94,15 @@ TABLE_ACL_SQL = """
     FROM pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) AS a
     WHERE c.oid = %(rel)s
     ORDER BY a.grantee, a.privilege_type
+"""
+# Names and types from the catalog: no data, no pg_stats, no defaults.
+COLUMNS_SQL = """
+    SELECT att.attname AS name, format_type(att.atttypid, att.atttypmod) AS type,
+           count(*) OVER () AS total
+    FROM pg_attribute att
+    WHERE att.attrelid = %(rel)s AND att.attnum > 0 AND NOT att.attisdropped
+    ORDER BY att.attnum
+    LIMIT %(limit)s
 """
 COLUMN_ACL_SQL = """
     SELECT att.attname AS column, a.grantee, a.privilege_type AS privilege,
@@ -183,6 +201,8 @@ def collect_object_privileges(
         edges.setdefault(row["member"], []).append(row["roleid"])
     table_acl = conn.execute(TABLE_ACL_SQL, {"rel": rel}).fetchall()
     column_acl = conn.execute(COLUMN_ACL_SQL, {"rel": rel}).fetchall()
+    columns = conn.execute(COLUMNS_SQL, {"rel": rel, "limit": MAX_COLUMNS}).fetchall()
+    total_columns = columns[0]["total"] if columns else 0
 
     acl = AclFacts(
         owner=owner_oid,
@@ -219,6 +239,8 @@ def collect_object_privileges(
     out = ObjectPrivilegesOutput(
         table=f"{schema}.{table}",
         owner=target["owner"],
+        columns=[Column(name=c["name"], type=c["type"]) for c in columns],
+        columns_truncated=total_columns > len(columns),
         table_acl=[
             AclEntry(**e | {"grantee": names.get(e["grantee"], str(e["grantee"]))})
             for e in table_acl
@@ -234,9 +256,12 @@ def collect_object_privileges(
             "Column privileges come from column-level grants (pg_attribute.attacl).",
             "A role also needs USAGE on the schema (has_schema_usage) to reach the table.",
             "Superusers bypass all checks.",
+            "columns: every column of the table with its type (from the catalog, no data); "
+            "a column without a column-level grant is readable only through table privileges.",
         ],
     )
     note_row_limit(out, len(out.roles), len(result), "roles")
+    note_row_limit(out, len(out.columns), total_columns, "columns")
     return fit_to_size(out, ("roles", "column_acl", "table_acl"))
 
 
@@ -249,6 +274,8 @@ def object_privileges(schema: str, table: str) -> ObjectPrivilegesOutput:
     owner, direct grant, "inherited via <role>" through role membership, PUBLIC). Use it
     for "who can read/change table X?" and to spot over-privileged roles (for example ALL
     on a table with personal data), including roles that get access only by membership.
+    Also lists every column of the table with its type (names only, no data), so column
+    grants can be checked against columns that hold personal data.
     """
     with tool_connection() as conn:
         return collect_object_privileges(conn, schema, table)

@@ -8,7 +8,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# eval output (latest.* is committed on purpose in phase 4)
+# eval output: timestamped result files are ignored; latest.json / latest.md are tracked and
+# written only by a complete run (no --case/--category filter, not interrupted, preflight ok)
 evals/results/*
 !evals/results/latest.json
 !evals/results/latest.md

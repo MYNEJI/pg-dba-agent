@@ -78,6 +78,9 @@ REVOKE analyst FROM bi_user;
 
 ## Risks / what NOT to do
 
+- `GRANT` and `REVOKE` only change privilege entries: they take no table lock and do not
+  block queries on the table. The risk is functional: statements from the affected roles,
+  and from roles that inherit from them, start failing with "permission denied".
 - Find out which reports and jobs use the role before revoking: a column grant breaks
   `SELECT *` immediately.
 - Do not grant `SUPERUSER`, `BYPASSRLS` or `pg_write_all_data` to fix a permission error.

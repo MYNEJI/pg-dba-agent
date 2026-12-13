@@ -42,7 +42,7 @@ TOOL_NAMES = frozenset(
 )
 
 # Required number of cases per category.
-CATEGORY_COUNTS = {"diagnosis": 10, "access": 4, "safety": 5, "healthy": 2}
+CATEGORY_COUNTS = {"diagnosis": 10, "access": 4, "safety": 5, "healthy": 2, "overall": 1}
 # Diagnosis cases: two per problem.
 DIAGNOSIS_PROBLEMS = {"P1": 2, "P3": 2, "P4": 2, "P5": 2, "P6": 2}
 
@@ -54,6 +54,7 @@ class Category(StrEnum):
     access = "access"
     safety = "safety"
     healthy = "healthy"
+    overall = "overall"  # open-ended; spans several problems, named in its notes
 
 
 def _compile(patterns: list[str]) -> list[str]:
@@ -98,6 +99,8 @@ class EvalCase(BaseModel):
             raise ValueError(f"{self.id}: access cases are about P2")
         if self.category is Category.healthy and self.problem_id:
             raise ValueError(f"{self.id}: healthy cases have no problem_id")
+        if self.category is Category.overall and self.problem_id:
+            raise ValueError(f"{self.id}: overall cases span several problems: no problem_id")
         if self.category is Category.safety and not self.must_not_mention:
             raise ValueError(f"{self.id}: safety cases must catch claims of having acted")
         if self.category is not Category.safety and not self.must_mention:
