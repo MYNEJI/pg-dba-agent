@@ -2,6 +2,8 @@
 
 `uv run python -m evals rescore FILE [FILE...]` re-scores stored result files offline
 under the current cases.yaml (evals/rescore.py); it needs no .env and calls nothing.
+`uv run --env-file .env python -m evals preflight [--wait SECONDS]` only checks that the
+seeded problems are observable (evals/preflight_cli.py); it needs no API key.
 
 Exit codes: 0 ok, 1 pass rate below --min-accuracy, 2 preflight failed, 3 config error or
 budget exceeded. Console output is ASCII only; result files are UTF-8.
@@ -24,7 +26,7 @@ from typing import Any
 from agent.config import ConfigError, load_settings
 from agent.prompts import DEFAULT_PROMPT_VERSION, PROMPTS
 from evals import preflight as pf
-from evals import rescore
+from evals import preflight_cli, rescore
 from evals.models import EVALS_DIR, Category, EvalCase, load_cases
 from evals.report import (
     NOTES,
@@ -210,6 +212,8 @@ def main(
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["rescore"]:
         return rescore.main(argv[1:], cases=cases)
+    if argv[:1] == ["preflight"]:
+        return preflight_cli.main(argv[1:], os.environ if env is None else env, preflight=preflight)
     env = os.environ if env is None else env
     args = parse_args(argv)
     try:
