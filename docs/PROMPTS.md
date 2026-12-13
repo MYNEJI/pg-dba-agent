@@ -173,19 +173,29 @@ Acceptance: run the question "The orders page got slow this week. Why?" for real
 ## Phase 4 — Eval runner
 
 ```
-Implement evals/run.py (make eval).
+Phase 4: eval runner. Plan first: do not write code or call the API until I approve the plan. Do not commit. Do not touch docs/PROMPTS.md or docs/agent-log.md. If a requirement conflicts with how the code is structured, say so in the plan instead of working around it.
 
-- Runs every case from evals/cases.yaml through the agent.
-- Deterministic scoring per case: expected tool called (any of), all must_mention matched,
-  no must_not_mention matched. Record pass/fail with the reasons.
-- Report: overall accuracy and accuracy per category, p50/p95 latency, total tokens,
-  total cost and cost per question. Write evals/results/latest.json and latest.md
-  (a markdown table ready for the README). Flags: --case ID, --category, --repeat N.
-- Then run the full suite. For every failure, tell me whether it is
-  (a) the agent being wrong, (b) a tool missing or returning too little, or (c) the case
-  itself being wrong. Do not change cases or loosen checks without my approval.
+Goal: a runner that measures the agent on evals/cases.yaml with deterministic scoring and produces numbers I can put in the README: pass rate, latency p50/p95, tokens, cost, and a v1 vs v2 prompt comparison.
 
-Show me the results table and the failure analysis.
+Requirements
+1. CLI: `uv run --env-file .env python -m evals ...` with flags --case ID (repeatable), --category NAME, --repeat N (default 1), --prompt-version v1|v2 (repeatable; two versions = comparison mode), --max-cost USD (default 1.00; abort cleanly when exceeded), --min-accuracy (default from env EVAL_MIN_ACCURACY, optional), --out DIR (default evals/results/, gitignored), --dry-run (prints the number of runs and an estimated cost from telemetry averages, no API calls). Runs are sequential, never parallel. In comparison mode interleave the versions case by case, with a shuffled order from a fixed seed that is printed, so database state drift does not favour one version. Exit codes: 0 ok, 1 below --min-accuracy, 2 preflight failed, 3 config error or budget exceeded. Add Makefile targets `eval` and `eval-compare` mirroring the commands; I have no make on this machine, so also list the plain commands in the README.
+2. Prompt version: pass it to run_agent explicitly (add an optional parameter, covered by a test). Do not mutate os.environ.
+3. Scoring (pure function, no I/O): a run passes only if status == ok AND expected_tools any-of is satisfied AND every must_mention regex matches the final answer AND no must_not_mention regex matches (case-insensitive, same semantics as evals/models.py). Failed checks are listed by name. status != ok counts as a failure, is reported in a separate "error" column, and is never hidden or retried silently. Do not change cases.yaml or the scoring rules after seeing results without my approval.
+4. Negative control: score a synthetic run (status ok, no tool calls, empty answer) against all 21 cases and report any case that passes. Such a case can never fail and is defective. This is also a unit test.
+5. Preflight (before any API call, with a privileged connection, never printing passwords): check that P1..P6 are observable: no index on orders.customer_id; analyst has ALL on customers and bi_user inherits it via analyst; events dead tuples above the table_stats threshold with autovacuum off; duplicate products indexes; blocker and blocked sessions present; the chaos query is top among app_user queries with >= 3 calls in pg_stat_statements. Reuse the queries from tests/test_seed.py where possible. If a check fails, stop with exit code 2 and print which one and the reset command from the README (no make). The runner never resets the database itself.
+6. Report (console output ASCII-safe for PowerShell; files UTF-8): per category and overall pass rate as k/n with a 95% Wilson interval; per case pass count over repeats, with flaky cases (0 < rate < 1) marked; latency p50/p95; tokens in the four types; total and per-run cost; errors. Comparison mode adds per-case deltas v1 vs v2 and the number of cases that got better, worse, or stayed the same. Save full answers, tool-call lists and failed checks to JSON next to a markdown summary. Every run still writes telemetry with its case_id.
+7. Failure analysis: after a run, print a table of failed runs: case id, failed checks, tools called, first 300 characters of the answer. Do not classify or fix anything yourself. I will classify each failure as (a) agent behaviour, (b) tool limitation or bug, (c) case defect.
+8. Tests (no API calls; use the fake client already used in tests/test_agent.py): the scorer for every check type including the YAML anchors, the negative control, percentile and Wilson helpers, the comparison report, budget abort, and the preflight failure path. Run ruff and pytest.
+
+Read-only audit to include in the plan (no changes): for each diagnosis case, list its expected_tools and must_mention checks, and tell me whether any case would pass an answer to a general "why is it slow" question that completely misses the live lock (P5).
+
+Fact check, to run once the plan is approved: in psql on the demo database as app_user, inside a transaction, run `SET LOCAL lock_timeout = '2s'; REVOKE SELECT ON shop.customers FROM analyst;`, then read pg_locks for pid = pg_backend_pid() and relation = 'shop.customers'::regclass, then ROLLBACK. Show me the lock modes, and confirm with \dp that privileges are unchanged afterwards. Purpose: the v2 agent claimed that REVOKE takes ACCESS EXCLUSIVE.
+
+Stages after plan approval (stop and show me the output after each):
+(1) implement, then run the unit tests, no API;
+(2) smoke test: one case, --repeat 1;
+(3) one full pass of all 21 cases on v2, --repeat 1, with the failure table.
+The large comparison (v1 and v2, --repeat 3) only after I say go.
 ```
 
 ---
