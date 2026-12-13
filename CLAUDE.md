@@ -107,6 +107,7 @@ Docker Compose, GitHub Actions, PostgreSQL 16 with `pg_stat_statements`.
 | `make ask Q="..."` | Run the agent once |
 | `make eval` | Run the eval suite. Every run writes timestamped files to `evals/results/` (ignored by git); only a complete run (no `--case`/`--category` filter, not interrupted, preflight passed, not `--dry-run`) also writes the tracked `evals/results/latest.json` and `latest.md` |
 | `make eval-compare` | The eval suite on prompt v1 and v2, `--repeat 3`, with per-case deltas |
+| `uv run python -m evals rescore FILE...` | Re-score stored eval result files under the current `cases.yaml` (offline, no API, writes nothing) |
 
 Every `make` target must also be documented in the README as a plain `docker compose` /
 `uv run` command, because Windows users may not have `make`.

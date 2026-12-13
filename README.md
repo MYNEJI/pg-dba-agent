@@ -103,6 +103,9 @@ uv run --env-file .env python -m evals --prompt-version v1 --prompt-version v2 -
   also writes the tracked `latest.json` and `latest.md`.
 - **Exit codes:** 0 ok, 1 a version's pass rate is below `--min-accuracy`, 2 preflight
   failed, 3 config error or budget exceeded.
+- **Re-score:** `uv run python -m evals rescore FILE [FILE...]` re-scores stored result
+  JSON files under the current `cases.yaml` and prints recorded vs new verdicts and flips
+  per case and version; offline (no API, database, telemetry or `.env`), writes nothing.
 
 ## Agent
 
