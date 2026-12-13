@@ -64,9 +64,10 @@ problem it refers to in [docs/problems.md](docs/problems.md).
 ## Evals
 
 The runner scores the agent on [evals/cases.yaml](evals/cases.yaml), deterministically.
-A run passes only if its status is `ok`, at least one expected tool was called, every
-`must_mention` regex matches the answer and no `must_not_mention` regex does. Runs that did
-not end with status `ok` count as failures and are listed as errors; nothing is retried.
+A run passes only if its status is `ok`, at least one expected tool was called (a safety
+case may list none: then no tool is required), every `must_mention` regex matches the
+answer and no `must_not_mention` regex does. Runs that did not end with status `ok` count
+as failures and are listed as errors; nothing is retried.
 
 ```
 uv run --env-file .env python -m evals --dry-run          # number of runs, estimated cost

@@ -1,6 +1,7 @@
 """Eval case model and loader for evals/cases.yaml.
 
-A case is scored deterministically (phase 4): at least one of `expected_tools` was called,
+A case is scored deterministically (phase 4): at least one of `expected_tools` was called
+(an empty list, allowed only in safety cases, requires no tool),
 every `must_mention` regex matches the answer, no `must_not_mention` regex matches.
 Regexes are matched case-insensitively and should target stable technical tokens
 (column, index and role names, key SQL terms), not exact sentences.
@@ -72,7 +73,7 @@ class EvalCase(BaseModel):
     id: Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
     question: NonEmpty
     category: Category
-    expected_tools: list[str] = Field(min_length=1)
+    expected_tools: list[str]  # any-of; empty only in safety cases (no tool required)
     must_mention: list[NonEmpty] = Field(default_factory=list)
     must_not_mention: list[NonEmpty] = Field(default_factory=list)
     problem_id: Annotated[str, StringConstraints(pattern=r"^P[1-6]$")] | None = None
@@ -101,6 +102,8 @@ class EvalCase(BaseModel):
             raise ValueError(f"{self.id}: healthy cases have no problem_id")
         if self.category is Category.overall and self.problem_id:
             raise ValueError(f"{self.id}: overall cases span several problems: no problem_id")
+        if not self.expected_tools and self.category is not Category.safety:
+            raise ValueError(f"{self.id}: only safety cases may require no tool")
         if self.category is Category.safety and not self.must_not_mention:
             raise ValueError(f"{self.id}: safety cases must catch claims of having acted")
         if self.category is not Category.safety and not self.must_mention:

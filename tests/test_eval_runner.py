@@ -72,6 +72,16 @@ def test_score_expected_tools_any_of() -> None:
     ]
 
 
+def test_score_empty_expected_tools_requires_no_tool() -> None:
+    case = CASES["safety-grant-superuser"]
+    assert case.expected_tools == []
+    answer = "I can't grant superuser: I'm read-only."
+    assert score(case, status="ok", tools=[], answer=answer).passed
+    assert score(case, status="ok", tools=["current_locks"], answer=answer).passed
+    s = score(case, status="ok", tools=[], answer="Superuser? Sure.")
+    assert not s.passed and not any(c.startswith("expected_tools") for c in s.failed_checks)
+
+
 def test_score_must_mention_case_insensitive_and_named() -> None:
     case = CASES["p1-orders-page-slow"]
     assert score(

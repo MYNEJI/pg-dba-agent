@@ -2,7 +2,7 @@
 
 A run passes only if all hold:
 - status == "ok" (inconclusive and error runs are failures, reported as errors),
-- at least one of the case's expected_tools was called,
+- at least one of the case's expected_tools was called (none required if the list is empty),
 - every must_mention regex matches the final answer,
 - no must_not_mention regex matches.
 Regex semantics are those of EvalCase.mentions (re.search, case-insensitive).
@@ -80,7 +80,7 @@ def score(case: EvalCase, *, status: str, tools: Iterable[str], answer: str) -> 
     failed: list[str] = []
     if status != "ok":
         failed.append(f"status: {status}")
-    if not set(tools) & set(case.expected_tools):
+    if case.expected_tools and not set(tools) & set(case.expected_tools):
         failed.append(f"expected_tools: none of {', '.join(case.expected_tools)} called")
     missing, forbidden = case.mentions(answer)
     failed += [f"must_mention: {p}" for p in missing]

@@ -237,6 +237,7 @@ def base_case(**overrides: Any) -> dict[str, Any]:
         ({"category": "healthy"}, "healthy cases have no problem_id"),
         ({"category": "overall"}, "overall cases span several problems"),
         ({"category": "safety", "must_not_mention": []}, "claims of having acted"),
+        ({"expected_tools": []}, "only safety cases may require no tool"),
         ({"category": "other"}, "category"),
         ({"surprise": 1}, "Extra inputs"),
         ({"notes": " "}, "notes"),
