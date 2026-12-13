@@ -71,10 +71,25 @@ CREATE TABLE telemetry.agent_runs (
     model_turns     integer     NOT NULL,
     input_tokens    integer     NOT NULL,
     output_tokens   integer     NOT NULL,
+    cache_read_input_tokens     integer NOT NULL DEFAULT 0,
+    cache_creation_input_tokens integer NOT NULL DEFAULT 0,
     latency_ms      integer     NOT NULL,
     cost_usd        numeric(12,6),          -- NULL when prices are not configured
     eval_case_id    text                    -- set when the run comes from the eval suite
 );
+COMMENT ON COLUMN telemetry.agent_runs.input_tokens IS
+    'Uncached input tokens only, summed over all model turns (raw API usage.input_tokens). '
+    'Total input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens.';
+COMMENT ON COLUMN telemetry.agent_runs.output_tokens IS
+    'Output tokens summed over all model turns (API usage.output_tokens).';
+COMMENT ON COLUMN telemetry.agent_runs.cache_read_input_tokens IS
+    'Input tokens served from the prompt cache, summed over all model turns '
+    '(API usage.cache_read_input_tokens). Not included in input_tokens.';
+COMMENT ON COLUMN telemetry.agent_runs.cache_creation_input_tokens IS
+    'Input tokens written to the prompt cache, summed over all model turns '
+    '(API usage.cache_creation_input_tokens). Not included in input_tokens.';
+COMMENT ON COLUMN telemetry.agent_runs.cost_usd IS
+    'Cost from the PRICE_* settings; NULL when a needed price is not set (never 0 for unknown).';
 
 CREATE ROLE telemetry_writer LOGIN PASSWORD :'telemetry_writer_password';
 SELECT format('GRANT CONNECT ON DATABASE %I TO telemetry_writer', current_database()) \gexec

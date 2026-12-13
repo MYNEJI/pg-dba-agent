@@ -60,5 +60,45 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # The agent, on demand: `docker compose run --rm app ask "..."`. Profile "app" keeps it
+  # out of `docker compose up` (make demo).
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    # Explicit allowlist, no env_file: only these variables reach the container, filled at
+    # runtime by compose substitution from .env (or the shell). A secret added to .env later
+    # does not reach the container unless it is listed here. Nothing is baked into the
+    # image. Unset values become "", which the agent treats as unset.
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      ANTHROPIC_EFFORT: ${ANTHROPIC_EFFORT:-}
+      AGENT_PROMPT_VERSION: ${AGENT_PROMPT_VERSION:-}
+      PRICE_INPUT_PER_MTOK: ${PRICE_INPUT_PER_MTOK:-}
+      PRICE_OUTPUT_PER_MTOK: ${PRICE_OUTPUT_PER_MTOK:-}
+      PRICE_CACHE_READ_PER_MTOK: ${PRICE_CACHE_READ_PER_MTOK:-}
+      PRICE_CACHE_WRITE_PER_MTOK: ${PRICE_CACHE_WRITE_PER_MTOK:-}
+      ANTHROPIC_TIMEOUT_S: ${ANTHROPIC_TIMEOUT_S:-}
+      ANTHROPIC_MAX_RETRIES: ${ANTHROPIC_MAX_RETRIES:-}
+      AGENT_RUN_TIMEOUT_S: ${AGENT_RUN_TIMEOUT_S:-}
+      AGENT_MAX_INPUT_TOKENS: ${AGENT_MAX_INPUT_TOKENS:-}
+      AGENT_MAX_TURNS: ${AGENT_MAX_TURNS:-}
+      AGENT_MAX_OUTPUT_TOKENS: ${AGENT_MAX_OUTPUT_TOKENS:-}
+      MCP_DEAD_RATIO_FLAG: ${MCP_DEAD_RATIO_FLAG:-}
+      MCP_DEAD_TUPLES_FLAG: ${MCP_DEAD_TUPLES_FLAG:-}
+      MCP_LARGE_TABLE_ROWS: ${MCP_LARGE_TABLE_ROWS:-}
+      MCP_MIN_SEQ_SCANS: ${MCP_MIN_SEQ_SCANS:-}
+      # Inside the compose network Postgres is postgres:5432, not 127.0.0.1:PG_HOST_PORT.
+      # The agent gets only its two role URLs, never the bare passwords.
+      AGENT_RO_DATABASE_URL: postgresql://agent_ro:${AGENT_RO_PASSWORD}@postgres:5432/shop
+      TELEMETRY_DATABASE_URL: postgresql://telemetry_writer:${TELEMETRY_WRITER_PASSWORD}@postgres:5432/shop
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kb-loader:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:

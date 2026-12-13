@@ -1,4 +1,7 @@
+# Secrets never enter a build context: .env and any .env.* variant except the example.
 .env
+.env.*
+!.env.example
 .git
 .venv
 **/__pycache__

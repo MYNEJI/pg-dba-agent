@@ -19,7 +19,7 @@ lint:
 	uv run ruff check . && uv run ruff format --check .
 
 ask: .env
-	@echo "make ask: the agent arrives in phase 3" && exit 1
+	uv run --env-file .env python -m agent ask "$(Q)"
 
 eval: .env
 	@echo "make eval: the eval runner arrives in phase 4" && exit 1

@@ -16,7 +16,7 @@ Run them from the repo root. The first time, create `.env` from the example
 | `make reset` | `docker compose down -v` then `docker compose up -d --build --wait` | Fresh, identical database |
 | `make test` | `uv run --env-file .env pytest` | Tests against the running database |
 | `make lint` | `uv run ruff check . && uv run ruff format --check .` | Lint and format check |
-| `make ask Q="..."` | not implemented yet (phase 3) | Run the agent once |
+| `make ask Q="..."` | `uv run --env-file .env python -m agent ask "..."` (or in Docker: `docker compose run --rm app ask "..."`) | Run the agent once |
 | `make eval` | not implemented yet (phase 4) | Run the eval suite |
 
 Postgres listens on `127.0.0.1:55432` (set `PG_HOST_PORT` in `.env` to change it).
@@ -55,6 +55,57 @@ must be marked `<!-- no-exec: <reason> -->` on the line above it (currently none
 file (pydantic). Each case lists the tools expected (any of), regexes the answer must and
 must not match (case-insensitive, on stable tokens such as index and role names), and the
 problem it refers to in [docs/problems.md](docs/problems.md). The runner arrives in phase 4.
+
+## Agent
+
+`agent/` answers one question per run. It starts the MCP server (`python -m mcp_server`)
+as a child process over stdio, gives the model the MCP tools as Anthropic tool
+definitions, and runs a tool-calling loop with the Anthropic Python SDK. It is read-only:
+it recommends fix SQL ("run manually after review") and never executes it.
+
+```
+uv run --env-file .env python -m agent ask "The orders page got slow this week. Why?"
+uv run --env-file .env python -m agent ask "..." --json     # full result as JSON
+docker compose run --rm app ask "..."                        # same, in Docker
+```
+
+Needs `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` in `.env`. The text output ends with the
+tool calls, model turns, tokens, latency and cost; `--json` prints the whole `AgentResult`.
+Exit code: 0 for `ok` and `inconclusive`, 1 for `error`.
+
+- **Status.** `ok`: a final answer. `inconclusive`: a limit stopped the investigation
+  (8 model turns, the run time limit, the input token cap); the answer says which. `error`:
+  API or MCP failure, configuration error, a model refusal, or `max_tokens` (an answer that
+  would be truncated is not shown).
+- **Tokens.** `input_tokens` is **uncached input only**, exactly as the API reports it.
+  Cache reads and cache writes are counted separately; total input = all three. The same
+  holds for the columns of `telemetry.agent_runs`.
+- **Prompt caching.** Tool definitions and the system prompt form a cached prefix
+  (breakpoint on the system block), and the conversation is cached as it grows within a
+  run. The output reports whether the cache was read, only written, or not used.
+- **Cost.** From `PRICE_*_PER_MTOK` in `.env`. `null` (never 0) when a price the run
+  needed is not set, including the cache prices when the run used the cache.
+- **Limits** (all from `.env`, defaults in [agent/config.py](agent/config.py)):
+  `ANTHROPIC_TIMEOUT_S`, `ANTHROPIC_MAX_RETRIES`, `AGENT_RUN_TIMEOUT_S`,
+  `AGENT_MAX_INPUT_TOKENS`, `AGENT_MAX_TURNS`, `AGENT_MAX_OUTPUT_TOKENS`;
+  `ANTHROPIC_EFFORT` is optional (unset = the model's default, recorded as `default`).
+- **Telemetry.** Every run is written to `telemetry.agent_runs` as `telemetry_writer`. If
+  that fails, the agent prints a warning to stderr and still returns the answer.
+- **Secrets.** The MCP child process gets only `AGENT_RO_DATABASE_URL` and `MCP_*`
+  settings, never the API key. The key is redacted from anything the agent outputs or
+  stores. In Docker, `.env` is excluded from the build context. The `app` service has no
+  `env_file`: it passes an explicit allowlist of variables (API key, model, effort, prompt
+  version, prices, limits, `MCP_*`, and the two role URLs), filled from `.env` at runtime,
+  so a new secret added to `.env` never reaches the container unless it is added to that
+  list. Check a built image with `bash scripts/check-image-secrets.sh`.
+- **System prompt:** [agent/prompts.py](agent/prompts.py). Versions live side by side in
+  `PROMPTS` (`v1`, `v2`, ...); `AGENT_PROMPT_VERSION` selects one (default: the newest,
+  `DEFAULT_PROMPT_VERSION`), and the version actually sent is recorded with every run, so
+  the eval suite can compare versions on the same cases. A published version is never
+  edited (a test pins `v1`): change the prompt by adding a version.
+
+Tests use a fake Anthropic client and the real MCP server (`make test`). One test calls
+the real API and is skipped by default: `uv run --env-file .env pytest -m live`.
 
 ## MCP server
 

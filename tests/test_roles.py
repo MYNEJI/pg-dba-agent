@@ -130,8 +130,9 @@ def test_telemetry_writer_can_only_insert(telemetry_writer: psycopg.Connection) 
             """
             INSERT INTO telemetry.agent_runs
                 (question, status, model, prompt_version, model_turns,
-                 input_tokens, output_tokens, latency_ms)
-            VALUES ('test', 'ok', 'test-model', 'v0', 1, 1, 1, 1)
+                 input_tokens, output_tokens, cache_read_input_tokens,
+                 cache_creation_input_tokens, latency_ms, eval_case_id)
+            VALUES ('test', 'ok', 'test-model', 'v0', 1, 1, 1, 1, 1, 1, 'case')
             """
         )
     finally:
