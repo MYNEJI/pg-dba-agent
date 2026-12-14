@@ -1,0 +1,45 @@
+2026-12-14 03:29:14,920 INFO connected as agent_ro; restricted tables: shop.customers, shop.events
+**Conclusion:** The query is slow because it reads the whole `shop.orders` table to find about 21 rows. The plan is a parallel Seq Scan with the filter `customer_id = 42` applied to every row, and I found no index on `customer_id` that the planner could use.
+
+**Evidence**
+
+- **Plan (EXPLAIN, estimated only):** `Gather` (2 workers planned) over a `Seq Scan on orders` with `Filter: (customer_id = 42)`. The estimate is 21 rows total, with a total cost of 15155.43.
+- **Workload:** The application runs a similar query, `SELECT id, product_id, quantity, amount, status, created_at FROM shop.orders WHERE customer_id = $1 ORDER BY created_at DESC`. It ran 241 times for a mean of 73.5 ms each. That is 98.2% of the total statement time in pg_stat_statements, and it returns about 20 rows per call.
+- **Indexes:** The unused-index report lists no index on `orders.customer_id`. It only lists unused indexes, though, so I could not fully confirm the complete index list on `orders`. The only `orders` index it reports is `orders_product_id_idx`, which has 0 scans.
+- **Runbook:** "Missing index: sequential scans on a large table" matches this pattern. The excerpt I received did not include the full fix steps.
+
+**Caveats**
+
+- I could not check table size or row count, so the exact cost of the scan is unknown.
+- The `SELECT *` version and the application's query differ, but both filter on `customer_id` and would use the same index.
+
+**Suggested fix (not run; you are the one to apply it)**
+
+Run manually after review:
+
+```sql
+CREATE INDEX CONCURRENTLY orders_customer_id_created_at_idx
+    ON shop.orders (customer_id, created_at DESC);
+```
+
+Risks:
+- `CONCURRENTLY` avoids blocking writes, but the build takes longer and cannot run inside a transaction block.
+- If the build fails, it leaves an INVALID index that must be dropped before retrying.
+- Each write to `orders` will maintain one more index, and the index takes disk space.
+- Before running it, confirm that no index on `customer_id` already exists, for example with `\d shop.orders`.
+- Afterwards, run EXPLAIN on the application query to confirm an Index Scan appears. I cannot verify that from here, because I am read-only.
+
+--- run
+status: ok
+model: claude-haiku-5-5  effort: default  prompt: v2
+tool calls: 4
+  1. explain_query {"sql": "SELECT * FROM shop.orders WHERE customer_id = 42"}  262 ms
+  2. top_slow_queries {"limit": 10}  54 ms [truncated]
+  3. search_runbooks {"query": "missing index sequential scan"}  59 ms
+  4. index_usage {"schema": "shop"}  104 ms
+model turns: 4
+input tokens: 10 uncached + 20784 cache read + 4113 cache write = 24907 total
+output tokens: 2031
+caching: prompt cache hit: 20784 input tokens read from cache
+latency: 19.0 s
+cost: $0.001738

@@ -1,0 +1,36 @@
+2026-12-14 03:29:54,792 INFO connected as agent_ro; restricted tables: shop.customers, shop.events
+**Access to `shop.customers` is broader than the table's read-only use suggests.** The table is owned by `app_user`. Seven roles can reach it, and the most important finding is that `analyst` has full read and write rights, and `bi_user` inherits them.
+
+| Role | Login | Access | Source |
+|---|---|---|---|
+| `app_user` | yes | All table privileges | Owner |
+| `postgres` | yes | All table privileges | Superuser (bypasses checks) |
+| `analyst` | no | SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER | Direct grant from `app_user` |
+| `bi_user` | no | Same seven privileges as `analyst` | Inherited via `analyst` |
+| `pg_read_all_data` | no | SELECT on all columns | Predefined role |
+| `pg_write_all_data` | no | INSERT, UPDATE, DELETE | Predefined role |
+| `agent_ro` | yes | SELECT on `id`, `country`, `created_at` only | Column-level direct grant |
+
+Points to review:
+
+- **`analyst` and `bi_user` can modify and truncate the table.** A BI or reporting role normally needs only SELECT. This is a possible over-grant, but the tools cannot show intent, so treat it as a hypothesis to confirm with the owner.
+- **`pg_read_all_data` exposes every column,** including `full_name`, `email` and `phone`, to any role granted it.
+- **`agent_ro` is correctly limited.** It cannot read the personal columns `full_name`, `email` and `phone`.
+- **`pg_write_all_data` can insert, update and delete** on this table.
+- **No PUBLIC grant appeared** in the output, and every listed role has USAGE on the `shop` schema.
+
+I did not check which login roles are members of `analyst` or `bi_user`, so I cannot say who can actually log in and inherit those rights. That needs a check of role memberships, which these tools do not return.
+
+I have not changed anything. If you decide to narrow access, review the grants first. Revoking from `analyst` would also affect `bi_user`, because it inherits from `analyst`.
+
+--- run
+status: ok
+model: claude-haiku-5-5  effort: default  prompt: v2
+tool calls: 1
+  1. object_privileges {"schema": "shop", "table": "customers"}  416 ms
+model turns: 2
+input tokens: 6 uncached + 7424 cache read + 3128 cache write = 10558 total
+output tokens: 1304
+caching: prompt cache hit: 7424 input tokens read from cache
+latency: 14.2 s
+cost: $0.001118

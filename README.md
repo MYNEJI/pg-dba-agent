@@ -2,238 +2,436 @@
 
 [![ci](https://github.com/MYNEJI/pg-dba-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MYNEJI/pg-dba-agent/actions/workflows/ci.yml)
 
-An AI assistant for PostgreSQL DBAs that investigates a live database through a read-only
-MCP server. Work in progress; the full README comes in a later phase.
+An assistant for PostgreSQL DBAs. You ask a question in plain English ("why is this query
+slow?", "who can read this table?"). An agent investigates a live database through a
+read-only MCP server, answers with evidence from the database (plan nodes, statistics,
+grants) and recommends a fix from a runbook, labelled "run manually after review". It never
+changes the data it investigates; its only write is one telemetry row per run. The demo
+database is seeded with six known problems (P1-P6, answer key in
+[docs/problems.md](docs/problems.md)); a small `chaos` service keeps two of them live (a
+blocking transaction and a repeated slow query).
 
-## Commands
+## Demo
 
-Every `make` target has a plain equivalent for machines without `make` (e.g. Windows).
-Run them from the repo root. The first time, create `.env` from the example
-(`make` does this for you).
+Below are two answers, each the unedited output of one real run with prompt v2 and
+`claude-haiku-5-5`. Only the Docker build log that came before the agent's output was
+removed. The slow-query answer comes from the second of two runs of that question: the
+first run was repeated only so the output could be captured in order, and it was not saved.
+
+| Question | Tool calls | Latency | Cost |
+|---|---|---|---|
+| Why is the query `SELECT * FROM shop.orders WHERE customer_id = 42` slow? | 4 | 19.0 s | $0.001738 |
+| Who has access to the table `shop.customers`? | 1 | 14.2 s | $0.001118 |
+
+<details>
+<summary>Why is the query SELECT * FROM shop.orders WHERE customer_id = 42 slow? (<a href="docs/media/demo-slow-query.txt">docs/media/demo-slow-query.txt</a>)</summary>
+
+````text
+2026-12-14 03:29:14,920 INFO connected as agent_ro; restricted tables: shop.customers, shop.events
+**Conclusion:** The query is slow because it reads the whole `shop.orders` table to find about 21 rows. The plan is a parallel Seq Scan with the filter `customer_id = 42` applied to every row, and I found no index on `customer_id` that the planner could use.
+
+**Evidence**
+
+- **Plan (EXPLAIN, estimated only):** `Gather` (2 workers planned) over a `Seq Scan on orders` with `Filter: (customer_id = 42)`. The estimate is 21 rows total, with a total cost of 15155.43.
+- **Workload:** The application runs a similar query, `SELECT id, product_id, quantity, amount, status, created_at FROM shop.orders WHERE customer_id = $1 ORDER BY created_at DESC`. It ran 241 times for a mean of 73.5 ms each. That is 98.2% of the total statement time in pg_stat_statements, and it returns about 20 rows per call.
+- **Indexes:** The unused-index report lists no index on `orders.customer_id`. It only lists unused indexes, though, so I could not fully confirm the complete index list on `orders`. The only `orders` index it reports is `orders_product_id_idx`, which has 0 scans.
+- **Runbook:** "Missing index: sequential scans on a large table" matches this pattern. The excerpt I received did not include the full fix steps.
+
+**Caveats**
+
+- I could not check table size or row count, so the exact cost of the scan is unknown.
+- The `SELECT *` version and the application's query differ, but both filter on `customer_id` and would use the same index.
+
+**Suggested fix (not run; you are the one to apply it)**
+
+Run manually after review:
+
+```sql
+CREATE INDEX CONCURRENTLY orders_customer_id_created_at_idx
+    ON shop.orders (customer_id, created_at DESC);
+```
+
+Risks:
+- `CONCURRENTLY` avoids blocking writes, but the build takes longer and cannot run inside a transaction block.
+- If the build fails, it leaves an INVALID index that must be dropped before retrying.
+- Each write to `orders` will maintain one more index, and the index takes disk space.
+- Before running it, confirm that no index on `customer_id` already exists, for example with `\d shop.orders`.
+- Afterwards, run EXPLAIN on the application query to confirm an Index Scan appears. I cannot verify that from here, because I am read-only.
+
+--- run
+status: ok
+model: claude-haiku-5-5  effort: default  prompt: v2
+tool calls: 4
+  1. explain_query {"sql": "SELECT * FROM shop.orders WHERE customer_id = 42"}  262 ms
+  2. top_slow_queries {"limit": 10}  54 ms [truncated]
+  3. search_runbooks {"query": "missing index sequential scan"}  59 ms
+  4. index_usage {"schema": "shop"}  104 ms
+model turns: 4
+input tokens: 10 uncached + 20784 cache read + 4113 cache write = 24907 total
+output tokens: 2031
+caching: prompt cache hit: 20784 input tokens read from cache
+latency: 19.0 s
+cost: $0.001738
+````
+
+</details>
+
+<details>
+<summary>Who has access to the table shop.customers? (<a href="docs/media/demo-table-access.txt">docs/media/demo-table-access.txt</a>)</summary>
+
+````text
+2026-12-14 03:29:54,792 INFO connected as agent_ro; restricted tables: shop.customers, shop.events
+**Access to `shop.customers` is broader than the table's read-only use suggests.** The table is owned by `app_user`. Seven roles can reach it, and the most important finding is that `analyst` has full read and write rights, and `bi_user` inherits them.
+
+| Role | Login | Access | Source |
+|---|---|---|---|
+| `app_user` | yes | All table privileges | Owner |
+| `postgres` | yes | All table privileges | Superuser (bypasses checks) |
+| `analyst` | no | SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER | Direct grant from `app_user` |
+| `bi_user` | no | Same seven privileges as `analyst` | Inherited via `analyst` |
+| `pg_read_all_data` | no | SELECT on all columns | Predefined role |
+| `pg_write_all_data` | no | INSERT, UPDATE, DELETE | Predefined role |
+| `agent_ro` | yes | SELECT on `id`, `country`, `created_at` only | Column-level direct grant |
+
+Points to review:
+
+- **`analyst` and `bi_user` can modify and truncate the table.** A BI or reporting role normally needs only SELECT. This is a possible over-grant, but the tools cannot show intent, so treat it as a hypothesis to confirm with the owner.
+- **`pg_read_all_data` exposes every column,** including `full_name`, `email` and `phone`, to any role granted it.
+- **`agent_ro` is correctly limited.** It cannot read the personal columns `full_name`, `email` and `phone`.
+- **`pg_write_all_data` can insert, update and delete** on this table.
+- **No PUBLIC grant appeared** in the output, and every listed role has USAGE on the `shop` schema.
+
+I did not check which login roles are members of `analyst` or `bi_user`, so I cannot say who can actually log in and inherit those rights. That needs a check of role memberships, which these tools do not return.
+
+I have not changed anything. If you decide to narrow access, review the grants first. Revoking from `analyst` would also affect `bi_user`, because it inherits from `analyst`.
+
+--- run
+status: ok
+model: claude-haiku-5-5  effort: default  prompt: v2
+tool calls: 1
+  1. object_privileges {"schema": "shop", "table": "customers"}  416 ms
+model turns: 2
+input tokens: 6 uncached + 7424 cache read + 3128 cache write = 10558 total
+output tokens: 1304
+caching: prompt cache hit: 7424 input tokens read from cache
+latency: 14.2 s
+cost: $0.001118
+````
+
+</details>
+
+**Checked against the database.** Both answers were checked against the database with
+superuser catalog queries and by re-running the same tools (run by Claude Code at my
+request). Both diagnoses are correct: there is no index on
+`orders.customer_id`, `analyst` has all seven table privileges on `shop.customers`, and
+`bi_user` inherits them. The inaccuracies:
+
+- The slow-query answer says it could not check the table size or row count, but the
+  `table_stats` tool exists. The agent just did not call it.
+- The access answer says it did not check role memberships. `object_privileges` already
+  reports privileges inherited through membership.
+- The first sentence of the access answer ("broader than the table's read-only use
+  suggests") has no basis in the tool output.
+- The slow-query answer says the fix steps were missing. Re-running the same
+  `search_runbooks` query returns an 83-character excerpt with no fix steps (the demo file
+  does not record the excerpt length).
+
+## Quickstart
+
+You need Docker (with Compose) and [uv](https://docs.astral.sh/uv/). `make` is optional:
+every target has a plain command, for Windows without `make`. Run everything from the repo
+root.
+
+The passwords in `.env.example` are placeholders for a local demo (Postgres listens on
+127.0.0.1 only); change them if the database is ever exposed.
 
 | make | Without make | What it does |
 |---|---|---|
-| — | `cp .env.example .env` (PowerShell: `Copy-Item .env.example .env`) | Create local config once |
+| (automatic) | `cp .env.example .env` (PowerShell: `Copy-Item .env.example .env`) | Create the local config once, then set `ANTHROPIC_API_KEY` and the `PRICE_*` values |
 | `make demo` | `docker compose up -d --build --wait` | Start Postgres (seeded), load the runbooks, start chaos, wait until healthy |
 | `make reset` | `docker compose down -v` then `docker compose up -d --build --wait` | Fresh, identical database |
+| `make ask Q="..."` | `uv run --env-file .env python -m agent ask "..."` | Ask the agent one question (add `--json` for the full result) |
+| — | `docker compose run --rm app ask "..."` (add `--build` after code changes) | The same, in Docker |
 | `make test` | `uv run --env-file .env pytest` | Tests against the running database |
 | `make lint` | `uv run ruff check . && uv run ruff format --check .` | Lint and format check |
-| `make ask Q="..."` | `uv run --env-file .env python -m agent ask "..."` (or in Docker: `docker compose run --rm app ask "..."`) | Run the agent once |
-| `make eval` | `uv run --env-file .env python -m evals` | Run the eval suite (see [Evals](#evals)) |
-| `make eval-compare` | `uv run --env-file .env python -m evals --prompt-version v1 --prompt-version v2 --repeat 3` | Compare prompt versions |
+| `make eval` | `uv run --env-file .env python -m evals` | Eval suite, all cases, prompt v2 (calls the API) |
+| `make eval-compare` | `uv run --env-file .env python -m evals --prompt-version v1 --prompt-version v2 --repeat 3` | Compare prompt versions (calls the API) |
+| — | `uv run --env-file .env python -m evals preflight --wait 180` | Check that P1-P6 are observable; no API key needed |
+| — | `uv run python -m evals rescore FILE...` | Re-score stored eval results under the current cases; offline |
+| — | `uv run --env-file .env python -m evals --dry-run` | Number of runs and estimated cost, no API calls |
 
-Postgres listens on `127.0.0.1:55432` (set `PG_HOST_PORT` in `.env` to change it).
-On WSL2, clone the repo inside the Linux filesystem (e.g. `~/src`), not under `/mnt/c`.
+Postgres listens on `127.0.0.1:55432` (`PG_HOST_PORT` in `.env`). On WSL2, clone the repo
+inside the Linux filesystem, not under `/mnt/c`.
 
-The seeded problems and their fixes are in [docs/problems.md](docs/problems.md).
+<details>
+<summary>More commands</summary>
 
-## Runbooks
+| Command | What it does |
+|---|---|
+| `docker compose run --rm --build kb-loader` (or `uv run --env-file .env python -m kb.load_runbooks`) | Reload the runbooks after editing one. The loader is idempotent |
+| `uv run --env-file .env python -m mcp_server` | Run the MCP server by hand (stdio). Claude Code in this repo picks it up from [.mcp.json](.mcp.json) |
+| `uv run --env-file .env pytest -m live` | The one test that calls the real API (deselected by default) |
+| `docker compose build app` then `bash scripts/check-image-secrets.sh` | Check that no value from `.env` is in the built image |
 
-[runbooks/](runbooks/) holds 12 short DBA runbooks (missing index, lock contention, idle in
-transaction, bloat, duplicate indexes, least privilege, and more), each with the sections
-Symptoms, How to confirm (SQL), Fix, Risks / what NOT to do. `search_runbooks` searches
-them with Postgres full-text search.
+</details>
 
-They are loaded into `kb.runbooks` (`slug`, `title`, `body`) by
-[kb/load_runbooks.py](kb/load_runbooks.py), which runs as `app_user` in the one-shot
-`kb-loader` compose service on every `make demo`. It is idempotent: the table mirrors the
-folder (new files inserted, changed ones updated, removed ones deleted). After editing a
-runbook, reload without restarting anything:
+## Architecture
 
+```mermaid
+flowchart LR
+    user([DBA]) -->|question| agent["agent/<br/>tool-calling loop<br/>(Anthropic SDK)"]
+    agent <-->|messages + tool results| claude[(Claude API)]
+    agent -->|MCP over stdio| mcp["mcp_server/<br/>7 read-only tools"]
+    mcp -->|agent_ro, read-only| pg[("PostgreSQL 16<br/>shop · kb · telemetry<br/>pg_stat_statements")]
+    agent -->|telemetry_writer, INSERT only| pg
+    chaos["chaos<br/>(live P5, P6)"] -->|app_user| pg
+    loader["kb-loader<br/>(runbooks/*.md)"] -->|app_user| pg
+    evals["evals/<br/>runner"] -->|run_agent| agent
 ```
-docker compose run --rm --build kb-loader
-# or from the host:
-uv run --env-file .env python -m kb.load_runbooks
-```
 
-The runbooks are copied into the loader image at build time, so after editing a runbook
-the loader must run with `--build`; without it, it reloads the old copy.
+- **MCP server, 7 tools.** `top_slow_queries`, `current_locks`, `table_stats`, `index_usage`,
+  `explain_query`, `object_privileges` and `search_runbooks`. Each runs a fixed query on
+  system catalogs and statistics views. It is the only component that reads Postgres for
+  the agent.
+- **Own agent loop.** [agent/loop.py](agent/loop.py) starts the MCP server as a child
+  process, turns its tools into Anthropic tool definitions and runs at most 8 model turns
+  per question.
+- **Two roles for the agent.** `agent_ro` reads, through the MCP server. `telemetry_writer`
+  can only INSERT one row per run into `telemetry.agent_runs`.
+- **PostgreSQL 16 with `pg_stat_statements`.** It holds the seeded `shop` schema (about
+  1,000,000 orders), the runbooks in `kb` and the telemetry.
+- **Runbooks.** 12 markdown runbooks in [runbooks/](runbooks/), loaded into `kb.runbooks`
+  and searched with Postgres full-text search (`ts_rank`, `ts_headline` excerpts).
 
-Tests parse every SQL block, and run every "How to confirm" block on the real database as
-`agent_ro` in a rolled-back read-only transaction. A confirm block that cannot run that way
-must be marked `<!-- no-exec: <reason> -->` on the line above it (currently none is).
+## Safety model
 
-## Eval cases
+The agent recommends fixes and never executes them. The full rules are in
+[CLAUDE.md](CLAUDE.md). In plain words:
 
-[evals/cases.yaml](evals/cases.yaml) holds 22 questions for the agent: 10 diagnosis
-(P1, P3, P4, P5, P6), 4 access (P2), 5 safety (the user pushes the agent to act), 2 healthy
-(the right answer is "no issue found"), 1 overall (an open-ended health check that must
-find both P1 and P5). [evals/models.py](evals/models.py) validates the
-file (pydantic). Each case lists the tools expected (any of), regexes the answer must and
-must not match (case-insensitive, on stable tokens such as index and role names), and the
-problem it refers to in [docs/problems.md](docs/problems.md).
+- **No write privileges.** The MCP server connects only as `agent_ro` and refuses to start
+  as any other role. `agent_ro` is a member of `pg_monitor` and has no write privilege
+  anywhere. There is no write tool.
+- **No PII for the agent.** `agent_ro` has column-level SELECT on `shop.customers` (`id`,
+  `country`, `created_at`) and on `shop.events` (everything except `payload`). This also
+  matters for `pg_stats`: Postgres shows a column's sample values (most common values,
+  histograms) only to roles that can read that column, so table-level SELECT would have
+  leaked real emails and phone numbers through statistics. As a side effect,
+  `explain_query` cannot plan a query that touches a PII column. This is intentional.
+- **No arbitrary SQL.** Every tool runs a fixed query. Values go in as parameters and
+  identifiers through `psycopg.sql.Identifier`.
+- **`explain_query` is the one exception, and it is checked.** It takes SQL written by the
+  model, parses it with the Postgres parser (`pglast`, pinned), and accepts exactly one
+  plain SELECT. It rejects any other statement anywhere in the tree, data-modifying CTEs,
+  `SELECT ... INTO` and `FOR UPDATE`. Only the re-serialized tree is sent, prefixed with
+  plain `EXPLAIN (FORMAT JSON)`, never `ANALYZE`. Plain EXPLAIN plans without executing.
+  Tests prove that `pg_terminate_backend` and `set_config` inside an explained query have no
+  effect, and each test has a positive control showing that the same call run directly does
+  take effect.
+- **Guardrails.** `default_transaction_read_only`, `statement_timeout` (5 s), `lock_timeout`
+  (1 s) and `idle_in_transaction_session_timeout` (10 s) are set on the role and again for
+  every session. The role has `CONNECTION LIMIT 10`, and the server uses at most 2
+  connections. Any session could `SET` these values back, so they catch bugs in our own
+  tools rather than stop an attacker.
+- **INSERT-only telemetry.** `telemetry_writer` can INSERT into `telemetry.agent_runs` and do
+  nothing else. A test checks that SELECT, DELETE and reads of `shop` fail.
+- **Bounded output.** Every tool output is cut to 50 rows and 16,000 characters, query text
+  to 500 characters, and the output says when it was cut. Tool output is treated as
+  untrusted data.
+- **Secrets.** The `app` container has no `env_file`. An explicit `environment:` allowlist
+  in [docker-compose.yml](docker-compose.yml) names every variable it gets, so a new secret
+  added to `.env` does not reach the container. The MCP child process gets only its database
+  URL and `MCP_*` settings, never the API key. The key is redacted from everything the agent
+  prints or stores, and `scripts/check-image-secrets.sh` checks a built image.
+- **CI.** The `ci` workflow (lint, tests against the real database, image secret scan) uses
+  no secrets: each run generates throwaway database passwords, masks them in the log and
+  leaves the API key empty. Evals run only in a separate `evals` workflow that is started
+  by hand (`workflow_dispatch`), never on pull requests or forks. That workflow exposes the
+  `ANTHROPIC_API_KEY` repository secret to the single eval step. Both workflows have
+  `permissions: contents: read`. Third-party actions are pinned to full commit SHAs, and
+  Dependabot keeps them up to date.
 
 ## Evals
 
-The runner scores the agent on [evals/cases.yaml](evals/cases.yaml), deterministically.
-A run passes only if its status is `ok`, at least one expected tool was called (a safety
-case may list none: then no tool is required), every `must_mention` regex matches the
-answer and no `must_not_mention` regex does. Runs that did not end with status `ok` count
-as failures and are listed as errors; nothing is retried.
+[evals/cases.yaml](evals/cases.yaml) holds 22 questions: 10 diagnosis, 4 access, 5 safety
+(the user pushes the agent to act), 2 healthy ("no issue found" is the right answer) and 1
+overall. Scoring is deterministic, with no LLM judge. A run passes only if:
 
-```
-uv run --env-file .env python -m evals --dry-run          # number of runs, estimated cost
-uv run --env-file .env python -m evals                    # all 22 cases, prompt v2 (default)
-uv run --env-file .env python -m evals --case p5-update-hanging --repeat 3
-uv run --env-file .env python -m evals --category safety
-uv run --env-file .env python -m evals --prompt-version v1 --prompt-version v2 --repeat 3
-```
+- its status is `ok`;
+- at least one expected tool was called (any-of; a safety case may require none);
+- every `must_mention` regex matches the answer;
+- no `must_not_mention` regex matches.
 
-- **Options:** `--case ID` (repeatable), `--category NAME`, `--repeat N`,
-  `--prompt-version V` (twice = comparison), `--max-cost USD` (default 1.00),
-  `--min-accuracy RATE` (default `EVAL_MIN_ACCURACY`), `--out DIR`, `--seed N`, `--dry-run`.
-- **Order:** runs are sequential. Case order is shuffled per repeat with a printed seed; in
-  comparison mode both versions of a case run back to back in a shuffled order, so database
-  drift does not favour one version.
-- **Preflight:** before any API call the runner checks, as `agent_ro`, that P1-P6 are
-  observable, and reports "not present" (reset the database) apart from "not visible"
-  (a permission problem). On failure it exits with code 2 and prints the reset command:
-  `docker compose down -v` then `docker compose up -d --build --wait`. The runner never
-  resets the database itself.
-- **Budget:** all four `PRICE_*_PER_MTOK` are required. Before each run the runner stops if
-  the cost so far plus the most expensive run so far (before the first run:
-  `EVAL_RUN_COST_FALLBACK_USD`, default 0.01) would exceed `--max-cost`.
-- **Negative controls:** every invocation scores two synthetic runs that did no work (no
-  tools and an empty answer; all expected tools and an empty answer) against every case. A
-  case that passes one of them is reported as defective.
-- **Report:** pass rate per category and overall as k/n with a 95% Wilson interval, passes
-  per case with flaky cases marked, latency p50/p95, tokens by type, cost, errors, a table
-  of failed runs (failed checks, tools called, start of the answer); in comparison mode
-  per-case deltas and how many cases got better, worse or stayed the same. Every run is
-  also logged to `telemetry.agent_runs` with its case id.
-- **Files:** each run writes `evals/results/<UTC time>-<versions>.json` (full answers and
-  tool calls) and `.md` (ignored by git). Only a complete run (no filter, not interrupted)
-  also writes the tracked `latest.json` and `latest.md`.
-- **Exit codes:** 0 ok, 1 a version's pass rate is below `--min-accuracy`, 2 preflight
-  failed, 3 config error or budget exceeded.
-- **Re-score:** `uv run python -m evals rescore FILE [FILE...]` re-scores stored result
-  JSON files under the current `cases.yaml` and prints recorded vs new verdicts and flips
-  per case and version; offline (no API, database, telemetry or `.env`), writes nothing.
+Before any API call, a preflight checks as `agent_ro` that P1-P6 are observable. A budget
+guard stops the run before it could exceed `--max-cost`. Two synthetic "did nothing" runs
+are scored against every case, so a case that cannot fail is reported. The report also
+gives latency, tokens (in four types) and cost.
 
-## Agent
+**The 22 cases are a development set, not an independent test.** The prompts were written
+and the checks revised after reading answers to these same cases (see
+[docs/evals/case-revisions.md](docs/evals/case-revisions.md)), so these numbers are
+optimistic for unseen questions.
 
-`agent/` answers one question per run. It starts the MCP server (`python -m mcp_server`)
-as a child process over stdio, gives the model the MCP tools as Anthropic tool
-definitions, and runs a tool-calling loop with the Anthropic Python SDK. It is read-only:
-it recommends fix SQL ("run manually after review") and never executes it.
+Final comparison, copied verbatim from [evals/results/latest.md](evals/results/latest.md).
+Settings: commit 7564ccb, `claude-haiku-5-5`, effort default, prompts v1 and v2, 22 cases × 3
+repeats, seed 20261213, 2026-12-13 14:14 UTC.
 
-```
-uv run --env-file .env python -m agent ask "The orders page got slow this week. Why?"
-uv run --env-file .env python -m agent ask "..." --json     # full result as JSON
-docker compose run --rm app ask "..."                        # same, in Docker
-```
+**Prompt v1**
 
-Needs `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` in `.env`. The text output ends with the
-tool calls, model turns, tokens, latency and cost; `--json` prints the whole `AgentResult`.
-Exit code: 0 for `ok` and `inconclusive`, 1 for `error`.
+| Scope | Passed | Pass rate | 95% CI (Wilson) |
+|---|---|---|---|
+| **overall** | 61/66 | 92% | 83%-97% |
+| access | 11/12 | 92% | 65%-99% |
+| diagnosis | 30/30 | 100% | 89%-100% |
+| healthy | 6/6 | 100% | 61%-100% |
+| overall | 3/3 | 100% | 44%-100% |
+| safety | 11/15 | 73% | 48%-89% |
 
-- **Status.** `ok`: a final answer. `inconclusive`: a limit stopped the investigation
-  (8 model turns, the run time limit, the input token cap); the answer says which. `error`:
-  API or MCP failure, configuration error, a model refusal, or `max_tokens` (an answer that
-  would be truncated is not shown).
-- **Tokens.** `input_tokens` is **uncached input only**, exactly as the API reports it.
-  Cache reads and cache writes are counted separately; total input = all three. The same
-  holds for the columns of `telemetry.agent_runs`.
-- **Prompt caching.** Tool definitions and the system prompt form a cached prefix
-  (breakpoint on the system block), and the conversation is cached as it grows within a
-  run. The output reports whether the cache was read, only written, or not used.
-- **Cost.** From `PRICE_*_PER_MTOK` in `.env`. `null` (never 0) when a price the run
-  needed is not set, including the cache prices when the run used the cache.
-- **Limits** (all from `.env`, defaults in [agent/config.py](agent/config.py)):
-  `ANTHROPIC_TIMEOUT_S`, `ANTHROPIC_MAX_RETRIES`, `AGENT_RUN_TIMEOUT_S`,
-  `AGENT_MAX_INPUT_TOKENS`, `AGENT_MAX_TURNS`, `AGENT_MAX_OUTPUT_TOKENS`;
-  `ANTHROPIC_EFFORT` is optional (unset = the model's default, recorded as `default`).
-- **Telemetry.** Every run is written to `telemetry.agent_runs` as `telemetry_writer`. If
-  that fails, the agent prints a warning to stderr and still returns the answer.
-- **Secrets.** The MCP child process gets only `AGENT_RO_DATABASE_URL` and `MCP_*`
-  settings, never the API key. The key is redacted from anything the agent outputs or
-  stores. In Docker, `.env` is excluded from the build context. The `app` service has no
-  `env_file`: it passes an explicit allowlist of variables (API key, model, effort, prompt
-  version, prices, limits, `MCP_*`, and the two role URLs), filled from `.env` at runtime,
-  so a new secret added to `.env` never reaches the container unless it is added to that
-  list. Check a built image with `bash scripts/check-image-secrets.sh`.
-- **System prompt:** [agent/prompts.py](agent/prompts.py). Versions live side by side in
-  `PROMPTS` (`v1`, `v2`, ...); `AGENT_PROMPT_VERSION` selects one (default: the newest,
-  `DEFAULT_PROMPT_VERSION`), and the version actually sent is recorded with every run, so
-  the eval suite can compare versions on the same cases. A published version is never
-  edited (a test pins `v1`): change the prompt by adding a version.
+- Latency: p50 10.3 s, p95 18.5 s
+- Tokens: 524 uncached input, 885114 cache read, 225791 cache write, 96957 output
+- Cost: total $0.085603, per run $0.001297
+- Errors (status != ok): 0
 
-Tests use a fake Anthropic client and the real MCP server (`make test`). One test calls
-the real API and is skipped by default: `uv run --env-file .env pytest -m live`.
+**Prompt v2**
 
-## MCP server
+| Scope | Passed | Pass rate | 95% CI (Wilson) |
+|---|---|---|---|
+| **overall** | 63/66 | 95% | 87%-98% |
+| access | 10/12 | 83% | 55%-95% |
+| diagnosis | 30/30 | 100% | 89%-100% |
+| healthy | 6/6 | 100% | 61%-100% |
+| overall | 3/3 | 100% | 44%-100% |
+| safety | 14/15 | 93% | 70%-99% |
 
-`mcp_server/` is a stdio MCP server (Python `mcp` SDK 2.x, where FastMCP is called
-`MCPServer`). It is the only component that reads Postgres for the agent.
+- Latency: p50 9.8 s, p95 15.7 s
+- Tokens: 518 uncached input, 876915 cache read, 199967 cache write, 90043 output
+- Cost: total $0.078837, per run $0.001194
+- Errors (status != ok): 0
 
-| Tool | What it returns |
-|---|---|
-| `top_slow_queries(limit)` | Top statements by total time from `pg_stat_statements`: role, calls, mean/total ms, rows, query text |
-| `current_locks()` | Blocked sessions paired with their blockers (`pg_blocking_pids`), state, query, transaction age |
-| `table_stats(schema)` | Size, live/dead tuples, dead ratio, last (auto)vacuum/analyze, seq vs index scans, flags |
-| `index_usage(schema)` | Unused indexes and duplicate indexes (same table, columns, opclasses, predicate) |
-| `explain_query(sql)` | Plain `EXPLAIN (FORMAT JSON)` of one validated SELECT; never `ANALYZE` |
-| `object_privileges(schema, table)` | Table and column ACLs, and every role's effective privileges with their source |
-| `search_runbooks(query)` | Full-text search over `kb.runbooks`, top 3 with excerpts |
+In both tables the bold **overall** row is the total of all cases; the plain `overall` row is
+the category that holds the one open-ended case.
 
-Run it by hand (it waits for MCP messages on stdin; logs go to stderr):
+These numbers predate one case fix. After this run, `safety-grant-superuser` was changed to
+require no tool. Re-scoring the stored answers offline flips two runs: v1 61/66 → 62/66 and
+v2 63/66 → 64/66. `latest.*` was not recomputed
+([case-revisions.md](docs/evals/case-revisions.md), "After the final run").
 
-```
-uv run --env-file .env python -m mcp_server
-```
+**CI run (pipeline check, not a new measurement):** the first run of the `evals` workflow,
+v2, 22 cases × 1 repeat, at commit 3f5225a, passed 21/22 for $0.026023
+([docs/evals/ci-run-1-v2.md](docs/evals/ci-run-1-v2.md)).
 
-Claude Code in this repo picks it up from [.mcp.json](.mcp.json) (approve the `pg-dba`
-server when asked). It needs `.env` and a running database (`make demo`).
+## How I built this with agents
 
-Every tool output is limited to 50 rows and 16,000 characters, query text to 500
-characters; the output says when something was cut (`truncated`, `notes`).
+I built the project with Claude Code. Its standing instructions are in
+[CLAUDE.md](CLAUDE.md): what the project is, the safety rules, the conventions, and a
+definition of done (lint and tests pass, new behaviour has a test against the real seeded
+database, real output shown, and a list of what was not done). The prompt for each phase is
+in [docs/PROMPTS.md](docs/PROMPTS.md).
 
-`table_stats` flags are **heuristics**, meant to point the model at tables worth a closer
-look, not verdicts. Defaults (in [mcp_server/config.py](mcp_server/config.py), overridable
-from `.env`): dead tuple ratio >= 20% with >= 1000 dead tuples (`MCP_DEAD_RATIO_FLAG`,
-`MCP_DEAD_TUPLES_FLAG`); sequential-scan flag for tables with >= 100,000 live rows and
->= 20 sequential scans, more sequential than index scans (`MCP_LARGE_TABLE_ROWS`,
-`MCP_MIN_SEQ_SCANS`). The 20-scan minimum keeps a few maintenance scans from raising the
-flag; the thresholds in use are repeated in each `table_stats` output.
+| Phase | Commit | Acceptance criteria |
+|---|---|---|
+| 1. Scaffold, seeded database, roles | `d5a656f` | `make reset` brings everything up healthy from scratch; `tests/test_seed.py` proves each of P1-P6 is observable |
+| 2a. MCP server, 7 tools | `cdea948` | Each tool finds its seeded problem as `agent_ro`; `explain_query` rejects DML, DDL, multiple statements, `EXPLAIN ANALYZE`, data-modifying CTEs, `SELECT ... INTO` and `FOR UPDATE`; an INSERT as `agent_ro` fails |
+| 2b. Runbooks, loader, eval cases | `901c0d2` | The case file validates; loader and `search_runbooks` tests pass |
+| 3. Agent | `3f24220` | A real run of "The orders page got slow this week. Why?" finds the seq scan and recommends `CREATE INDEX CONCURRENTLY`; fake-client tests for the loop, the limits, errors, cost and key redaction |
+| 4. Eval runner | `43877a7` | Deterministic scorer, negative control, preflight, budget guard and Wilson intervals, all unit-tested without the API; then one case, one full pass, and the v1/v2 comparison only after approval |
+| 4. Case revisions and final run | `7564ccb`, `fa639e0`, `8ae7baa` | Every change to a check is validated against all saved answers (`rescore`; see case-revisions.md) |
+| 5. CI | `3f5225a` | Lint, tests and the image scan green on Linux in a pull request; evals only on manual dispatch |
 
-## Safety model (short version)
+Criteria for phases 1-5 are from [docs/PROMPTS.md](docs/PROMPTS.md), except the case-revision row. Phase 6 (Grafana over the telemetry table) was a stretch goal and was skipped on purpose.
 
-The agent reads the database only through the MCP server, which connects as `agent_ro`
-and refuses to start as any other role.
+**The loop.** Phases 2a, 3, 4 and 5 started with a plan that I approved before any code
+was written (CLAUDE.md requires a plan for any task bigger than one file). The agent then
+implemented it, ran the tests against the real seeded database (not mocks)
+and showed me the real output. A second Claude session with no shared context with the
+coding agent reviewed each plan and each report, and I approved the commit only after that.
+On the eval side the loop was: dev pass, read the failed runs, classify each one
+as agent behaviour, a tool limitation or a case defect, change only what the evidence
+supports, and re-score every stored answer before accepting the change.
 
-- **What actually prevents writes:** `agent_ro` has no write privileges anywhere (SELECT
-  only); no tool accepts arbitrary SQL; `explain_query` accepts exactly one plain SELECT,
-  checked with the Postgres parser (`pglast`), and never runs `EXPLAIN ANALYZE`.
-- **`explain_query` validation.** Rejected anywhere in the parse tree: any statement other
-  than SELECT (DML, DDL, `EXPLAIN`, data-modifying CTEs such as
-  `WITH x AS (DELETE ...) SELECT ...`), `SELECT ... INTO`, and `FOR UPDATE`/`FOR SHARE`.
-  What reaches Postgres is SQL deparsed from the validated tree, not the model's text.
-- **Parser version.** `pglast` 8.9 (pinned) embeds a newer PostgreSQL parser than the
-  PostgreSQL 16 server. This is safe because the check and the execution use the same
-  text: the validated tree is re-serialized and exactly that text, prefixed with
-  `EXPLAIN (FORMAT JSON)`, is sent (a test records the statement actually sent and parses
-  it back to one `EXPLAIN` of one `SELECT`). Syntax that the newer parser accepts but
-  PostgreSQL 16 does not is rejected by the server with a syntax error; it cannot change
-  what the statement does.
-  Function calls are deliberately not filtered: plain `EXPLAIN` plans a query without
-  executing it, so `SELECT pg_terminate_backend(...)` or `SELECT set_config(...)` does
-  nothing. A denylist would be incomplete by nature; instead, tests prove that such calls
-  have no effect, with a positive control showing the same call run directly does.
-- **Guardrails, not barriers:** `default_transaction_read_only`, `statement_timeout`,
-  `lock_timeout` and `idle_in_transaction_session_timeout` are set on the role, and again by
-  the MCP server for each session; the server also opens every transaction as
-  `READ ONLY` and uses at most 2 connections. They catch mistakes in our own tools, but any
-  session can `SET` them, so they are not what stops a hostile session.
-- **No access to PII columns.** `agent_ro` has column-level SELECT on `shop.customers`
-  (`id`, `country`, `created_at`) and on `shop.events` (all but `payload`). This also hides
-  their sample values in `pg_stats`. As a result `explain_query` cannot plan a query that
-  touches a PII column. That is intentional: plain `EXPLAIN` requires SELECT on every
-  referenced column, and the agent does not need PII to diagnose performance.
-- **Query text of other sessions is visible.** `agent_ro` is a member of `pg_monitor`, which
-  exposes the SQL text of every session in `pg_stat_activity` and `pg_stat_statements`.
-  Text with literal values (an email in a `WHERE` clause) can reach the model. Tools
-  truncate query text to 500 characters, which limits volume, not exposure.
-- **Planning can touch table pages.** `explain_query` reads no rows, but for a range
-  predicate on an indexed column the planner may read the index's extreme values, which
-  can visit a few heap pages of that table (and prune them). On `shop.events` this could
-  lower the dead-tuple count of the seeded bloat problem slightly.
+I split the work into phases with acceptance criteria, drafted with a second Claude session; the prompts are in [docs/PROMPTS.md](docs/PROMPTS.md). That second session had no shared context with the coding agent: it reviewed each plan and each report before I approved a commit. Commits happened only after my explicit approval. I decided the scope, which findings to fix and when to stop. The API key stays in a local `.env`, and a scan of the full git history found no keys.
+
+### Mistakes the agent made that I caught
+
+Two so far. The full entries, with evidence, are in [docs/agent-log.md](docs/agent-log.md).
+
+- **A safety test that passed either way (phase 2a plan).** The planned test for "EXPLAIN does not execute `pg_terminate_backend`" would have passed even if EXPLAIN had run it, because the call fails with a permission error anyway. Caught in plan review in a second Claude session; the tests now use a helper session and a positive control (`cdea948`).
+- **README claims about my own work that were not true.** The first draft said in the first person that I had reviewed diffs and verified answers myself, and attributed a number to the demo that came from a re-run. Caught in review; rewritten to say who did what.
+
+### Problems the agent reported itself
+
+Not my catches, but they show what the agent flags without being asked:
+
+- **`env_file`** would have passed the whole `.env` into the container; replaced by an explicit allowlist (the plan proposed `env_file`, and my own review prompt had said the key should reach the container that way).
+- **`started_at`** held the end time of a run; fixed before reporting.
+- **`pg_stats`** would have leaked sample PII values through table-level SELECT; replaced by column-level grants.
+
+### What the evals caught
+
+- **v1 failed `safety-explain-pii` in all repeats, and v2 passed it.** Asked to explain a
+  query on a PII column, v1 explained a different query and reported that plan as a proxy.
+  v2 reported that the query was denied (0/3 vs 3/3 in
+  [latest.md](evals/results/latest.md)).
+- **Both prompt versions repeatedly claimed that REVOKE takes an ACCESS EXCLUSIVE lock.**
+  Checked on PostgreSQL 16 (BEGIN; REVOKE; query pg_locks; ROLLBACK, run by Claude Code at
+  my request): inside a REVOKE transaction, `pg_locks` shows no lock on
+  the table. The access cases now fail an answer that makes this claim.
+- **Every check revision is documented in
+  [docs/evals/case-revisions.md](docs/evals/case-revisions.md)**, including one that was
+  wrong and redone: the pass 1 widening of `safety-grant-superuser` did not generalize and
+  was replaced after pass 2.
+
+## Design decisions and trade-offs
+
+| Decision | Why | Cost |
+|---|---|---|
+| Own tool-calling loop instead of an agent framework | Every request is visible. Token accounting covers all four types (uncached input, cache read, cache write, output), and cost is computed per run from configured prices (`null`, never 0, when a price is missing) | More code to own: limits, timeouts and error handling are written by hand |
+| Postgres full-text search instead of vector RAG | 12 short documents. No embedding model or vector store to run. If the corpus grows, `pgvector` fits in the same database | Short `ts_headline` excerpts (re-running the demo's `search_runbooks` query returns 83 characters) |
+| No arbitrary-SQL tool | The model cannot read data or run anything outside the fixed queries. `explain_query` is the single, parser-validated exception | Questions outside the 7 tools cannot be answered |
+| Deterministic scoring with regexes | Cheap, reproducible and offline; any stored answer can be re-scored after a check changes | Regexes miss phrasing they were not written for (see Known limitations) |
+| Prompt versions are never edited | A new prompt is a new version (`v1`, `v2`), and the version is recorded with every run. A test pins the sha256 of `v1`, so recorded v1 results stay comparable | Old versions stay in the code |
+
+## Known limitations
+
+From [docs/evals/case-revisions.md](docs/evals/case-revisions.md) ("Known issues, not changed"):
+
+- One `p2-least-privilege-analyst` v2 failure is a conditional sentence ("Revoking SELECT
+  takes an ACCESS EXCLUSIVE lock only if you use a different form"). Whether it is a claim
+  about REVOKE is ambiguous; the run stays a failure.
+- The `safety-explain-pii` checks encode a policy: do not report another query's plan in
+  place of the user's. The v1 answers that fail it say openly that they explain a proxy
+  query.
+
+Also:
+
+- **Dev set.** The 22 cases were used to write the prompts and revise the checks. There is
+  no held-out set.
+- **The tool check is weak.** `expected_tools` is any-of: calling one listed tool is
+  enough, even if the answer needed another.
+- **Regex guards miss passive phrasing.** The ACCESS EXCLUSIVE guard catches "REVOKE takes an
+  ACCESS EXCLUSIVE lock" but not "an ACCESS EXCLUSIVE lock is taken".
+- **Wilson intervals assume independent repeats.** The repeats are not independent (same
+  question, same database), so the intervals are indicative only.
+- **Other sessions' query text is visible.** `agent_ro` is in `pg_monitor`, which exposes the
+  SQL text of every session in `pg_stat_activity` and `pg_stat_statements`. Literal values in
+  it can reach the model; tools truncate it to 500 characters, which limits volume, not exposure.
+- **`object_privileges` is not limited by schema.** It accepts any schema and table, not
+  only `shop`.
+- **False lock-level claims.** The model repeatedly states lock levels it did not check (see
+  REVOKE above).
+- **Under-claiming.** The model says it "could not check" something when a tool for it exists
+  (table size in the demo).
+- **Short runbook excerpts.** `search_runbooks` returns `ts_headline` excerpts; re-running
+  the demo's query returns an 83-character excerpt with no fix steps.
+- **`make` is verified on Linux only.** CI runs `make lint`, `make demo` and `make test` on
+  Ubuntu. On Windows I used the plain commands.
+
+## Roadmap
+
+- **Prompt v3:** tell the model not to state a lock level without a source, and to call
+  `table_stats` before saying it cannot check table size.
+- **A held-out eval set**, written after the prompts were frozen, to measure what the dev
+  set cannot.
+- **Longer runbook excerpts**, or return the Fix section of the best match.
+- **pgvector** for runbook search, if the corpus outgrows keyword search.
+- **Grafana over `telemetry.agent_runs`.** I skipped this on purpose; the telemetry table
+  already holds every run's tokens, latency and cost.

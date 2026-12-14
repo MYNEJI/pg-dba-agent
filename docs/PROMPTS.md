@@ -203,16 +203,21 @@ The large comparison (v1 and v2, --repeat 3) only after I say go.
 ## Phase 5 — CI (parallel with 6)
 
 ```
-Add GitHub Actions.
+Part B. Phase 5: CI with GitHub Actions. Plan first: do not write files or push anything until I approve the plan. Do not commit.
 
-1. ci.yml on push and PR: uv setup, ruff, then `docker compose up -d postgres chaos`,
-   wait for healthy, run pytest (MCP tool tests and agent unit tests). No API key needed.
-2. evals.yml on workflow_dispatch: same setup plus the ANTHROPIC_API_KEY secret, runs
-   make eval, uploads evals/results as an artifact, fails if overall accuracy is below
-   EVAL_MIN_ACCURACY (default 0.8). This is the regression gate.
-3. A CI badge for the README.
+Goal: two workflows that make the repository verifiable by a stranger, and that run the Makefile on Linux for the first time.
 
-Make sure the workflow works with the LF line-ending setup and does not print secrets.
+1. .github/workflows/ci.yml, on push to main and on pull_request, no secrets:
+   - job lint: ruff check and ruff format --check;
+   - job test: build and start the stack with the same commands as the README quickstart (use the Makefile targets), generate a throwaway .env in the job from .env.example (random letters-and-digits passwords, empty ANTHROPIC_API_KEY, never uploaded as an artifact), run pytest (the live test stays deselected), print docker compose logs on failure, tear down;
+   - job image: build the app image and run scripts/check-image-secrets.sh against it.
+2. .github/workflows/evals.yml: workflow_dispatch only, with inputs for prompt versions and repeat; uses the repository secret ANTHROPIC_API_KEY; the four PRICE_* values as plain env; runs the eval command with --min-accuracy from EVAL_MIN_ACCURACY (default 0.8) and --max-cost; uploads evals/results as an artifact and writes the markdown summary to the job summary.
+3. Security constraints: `permissions: contents: read` at the top of both files; no pull_request_target; the evals workflow never runs on pull_request or on forks; pin third-party actions to full commit SHAs if you can verify them, otherwise to a major tag, and tell me which; a concurrency group that cancels superseded runs; no secrets echoed.
+4. Linux checks to plan for: the executable bit of scripts/*.sh in the git index (`git ls-files -s scripts`), line endings, every Makefile target that CI uses, the wait after `up --wait` until preflight (P5, P6) is observable, and uv setup with a cache.
+5. Work on a branch `ci/phase-5` and push that branch, not main. Check whether `gh` is installed and authenticated (`gh --version`, `gh auth status`) and tell me. If it is, open a pull request and watch the checks; if not, tell me and I will check the Actions page myself.
+6. Add a CI status badge line to the README only (the full README comes in phase 7).
+
+The plan must list: the files to create, the exact steps of each job, what will be verified on Linux for the first time, what I must do by hand on github.com (secrets, settings), and what can still fail. Then stop.
 ```
 
 ---
@@ -231,29 +236,39 @@ after a real eval run.
 
 ## Phase 7 — README
 
+Part A.
+
 ```
-Write README.md for a reviewer at a company hiring an Agentic Software Engineer. They will
-spend about 5 minutes on it. Sections:
+Write README.md (replace the current one; keep its working command lines and the CI badge). Do not commit or push; I review first.
+Audience: a reviewer at a company hiring an Agentic Software Engineer, about 5 minutes. English, short paragraphs, tables where useful, no marketing language.
+Hard rules: every number, command and claim must come from a file in this repo or from a command you ran; at the end list each number with its source file. Do not mention parallel worktrees or anything we did not do. Do not write entries for docs/agent-log.md. Where my own words are needed, leave a visible <!-- TODO(Zhanara): ... --> and list all TODOs at the end.
+Sections:
+1. What it is (one paragraph), CI badge, demo. Demo: embed the real answers from docs/media/demo-slow-query.txt and docs/media/demo-table-access.txt in collapsible <details> blocks, text unedited, and state: unedited output of one real run each (prompt v2, claude-haiku-5-5, cost and latency taken from the files), docker build log removed; the slow-query answer is the second of two runs of that question (the first was re-run only to capture the output in order and was not saved). Add a short "checked against the database" note: the diagnoses are correct; the inaccuracies found were: it said it could not check the table size although table_stats exists; it said it did not check role memberships although object_privileges already includes inheritance; the first sentence of the access answer ("broader than the table's read-only use suggests") has no basis in the tool output; the runbook excerpt it received was 83 characters. Screenshot: leave a TODO, no image tag until the file exists.
+2. Quickstart: the real Makefile targets plus the plain docker compose / uv commands for Windows without make (including ask, `python -m evals preflight` and `rescore`). Verify each command exists (`make -n <target>`, `--help`); do not run paid commands.
+3. Architecture: a mermaid diagram plus 5 lines (7 MCP tools, own agent loop, roles agent_ro / telemetry_writer, Postgres 16 with pg_stat_statements, runbooks with full-text search).
+4. Safety model in plain words, from CLAUDE.md and the code: column-level grants so agent_ro cannot read PII (and why pg_stats matters), no arbitrary-SQL tool, EXPLAIN is checked not to execute, telemetry writer is INSERT-only, explicit environment allowlist for the container, key redaction, and how CI handles secrets (separate key, manual evals workflow, SHA-pinned actions).
+5. Evals: what is measured and how it is scored (deterministic checks); the table from evals/results/latest.md copied verbatim with its commit and settings; one separate line for the CI run from docs/evals/ci-run-1-v2.md, marked as one repeat and a pipeline check, not a new measurement. State plainly that the 22 cases are a dev set, not an independent test.
+6. How I built this with agents: link CLAUDE.md; the phases and their acceptance criteria (from git history and docs); the dev -> test -> fix loop; link docs/agent-log.md and leave the list of mistakes to me (TODO); a subsection "What the evals caught", facts only: v1 failed safety-explain-pii in all repeats while v2 passed (see latest.md); both versions repeatedly claimed that REVOKE takes an ACCESS EXCLUSIVE lock, which I checked on PostgreSQL 16 (REVOKE takes no table lock); the check catches it, and no exact counts here; link docs/evals/case-revisions.md for how checks were revised and the rule that any change to a check is validated against all saved answers.
+7. Design decisions and trade-offs: own tool loop instead of a framework (transparent token and cost accounting, four token types); Postgres full-text search instead of vector RAG (12 documents, no embedding infrastructure, a clear path to pgvector); no arbitrary-SQL tool; deterministic scoring (cheap, reproducible); prompt versions immutable (sha256 test).
+8. Known limitations: take them from docs/evals/case-revisions.md ("Known issues, not changed") and add: dev set; the any-of tool check is weak; regex guards miss passive phrasing; Wilson intervals assume independent repeats, which they are not; object_privileges is not limited by schema; false lock-level claims; under-claiming ("could not check" when a tool exists); the 83-character runbook excerpt; make was verified on Linux in CI, not on Windows.
+9. Roadmap: prompt v3 (confirm lock levels; call table_stats before saying it cannot), a held-out eval set, longer runbook excerpts, pgvector, Grafana (skipped on purpose).
+At the end print: the full README, the list of TODOs, and the number-to-source list. Do not commit or push.
+```
 
-1. One paragraph: what it is, and a short demo (GIF placeholder + one real example
-   question and answer copied from an actual run).
-2. Quickstart: `make demo`, `make ask`, `make eval`, plus the plain docker compose / uv
-   commands for Windows.
-3. Architecture: a mermaid diagram plus 5 lines of text.
-4. Safety model: the rules from CLAUDE.md in plain words.
-5. Evals: what is measured and the real latest.md table. No invented numbers.
-6. "How I built this with agents": my CLAUDE.md (link), how I split the work into phases
-   with acceptance criteria, which phases ran in parallel in git worktrees, the
-   dev → test → fix loop, and "Mistakes the agent made that I caught". Build the skeleton
-   from git history and docs/agent-log.md. Where personal content is needed, leave a
-   TODO for me. Do not write the mistakes yourself.
-7. Design decisions and trade-offs: own tool loop instead of a framework (transparent
-   token and cost accounting); Postgres full-text search instead of vector RAG (12
-   documents, no embedding infrastructure, clear path to pgvector); no arbitrary-SQL tool;
-   deterministic eval scoring (cheap, reproducible).
-8. Roadmap: what I deliberately did not build yet and why.
+Part B.
 
-Keep it tight: short paragraphs, tables where useful, no marketing language.
+```
+Edit README.md only. Do not commit or push. Do not touch the two TODO comments about my own words and my mistakes list.
+1. Intro: replace "It never changes the database." with: "It never changes the data it investigates; its only write is one telemetry row per run."
+2. Remove the screenshot TODO comment (line 13).
+3. Everywhere the README says the runbook excerpt was 83 characters "in the demo" or that the agent "received" 83 characters, say instead: re-running the same search_runbooks query returns an 83-character excerpt (the demo files do not contain that number). Affects the "Checked against the database" list, the design table and Known limitations.
+4. Attribution: "I verified both answers with superuser catalog queries and by re-running the same tools" -> "Both answers were checked against the database with superuser catalog queries and by re-running the same tools (run by Claude Code at my request)". "I checked this on PostgreSQL 16: ..." -> "Checked on PostgreSQL 16 (BEGIN; REVOKE; query pg_locks; ROLLBACK, run by Claude Code at my request): ...".
+5. In "The loop", replace "I reviewed the diff and the output, and only then was it committed." with: "A second Claude session with no shared context with the coding agent reviewed each plan and each report, and I approved the commit only after that."
+6. Known limitations: add one item about pg_monitor (agent_ro can see the text of other sessions' queries in pg_stat_activity and pg_stat_statements, which may contain literal values). Take the exact facts from the previous README (`git show HEAD:README.md` or the earlier commit), max 3 lines, and add nothing that is not in the code or that README.
+7. Replace "Checks were revised with evidence, not to make numbers go up." with "Every check revision is documented in docs/evals/case-revisions.md." If that file records a revision that was wrong and redone, add one clause saying so; otherwise add nothing.
+8. Quickstart: add one line that the passwords in .env.example are placeholders for a local demo (Postgres listens on 127.0.0.1 only) and should be changed if that is ever exposed.
+9. Under the v1/v2 tables add one line: the bold "overall" row is the total of all cases; the plain "overall" row is the category with the one open-ended case.
+Then print `git diff README.md` and confirm no secrets (sk-ant pattern and the four DB passwords by value, file names only).
 ```
 
 ---
