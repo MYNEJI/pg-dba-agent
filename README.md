@@ -2,26 +2,37 @@
 
 [![ci](https://github.com/MYNEJI/pg-dba-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MYNEJI/pg-dba-agent/actions/workflows/ci.yml)
 
-An assistant for PostgreSQL DBAs. You ask a question in plain English ("why is this query
-slow?", "who can read this table?"). An agent investigates a live database through a
-read-only MCP server, answers with evidence from the database (plan nodes, statistics,
-grants) and recommends a fix from a runbook, labelled "run manually after review". It never
-changes the data it investigates; its only write is one telemetry row per run. The demo
-database is seeded with six known problems (P1-P6, answer key in
-[docs/problems.md](docs/problems.md)); a small `chaos` service keeps two of them live (a
+A prototype assistant for PostgreSQL DBAs, evaluated only on a seeded demo database. You ask a
+question in plain English ("why is this query slow?", "who can read this table?"). An agent
+investigates a live database through a read-only MCP server, answers with evidence from the
+database (plan nodes, statistics, grants) and recommends a fix from a runbook, labelled "run
+manually after review". It never changes the data it investigates; its only write is one
+telemetry row per run. The demo database is seeded with six known problems (P1-P6, answer key
+in [docs/problems.md](docs/problems.md)); a small `chaos` service keeps two of them live (a
 blocking transaction and a repeated slow query).
+
+| ID | Seeded problem (from [docs/problems.md](docs/problems.md)) | Where |
+|---|---|---|
+| P1 | No index on `shop.orders.customer_id` | `shop.orders` |
+| P2 | `analyst` has ALL privileges on PII table; `bi_user` inherits them via membership | `shop.customers` |
+| P3 | Table bloat, autovacuum disabled | `shop.events` |
+| P4 | Two identical indexes | `shop.products` |
+| P5 | Session blocked by an idle-in-transaction session (kept live by `chaos`) | `shop.orders` row `id = 1` |
+| P6 | Frequent full-scan query on top of `pg_stat_statements` (kept live by `chaos`) | `shop.orders` |
 
 ## At a glance
 
 - **7 read-only MCP tools.** The agent recommends fixes and never runs them.
 - **Eval:** 22 dev-set cases, prompts v1 and v2, 3 repeats each. v2 passed 63/66 (95%, 95% CI
-  87%-98%), v1 61/66 (92%, 83%-97%). The overall difference is not statistically significant.
-- **Per run on `claude-haiku-5-5`:** v2 $0.001194 and p50 latency 9.8 s (v1 $0.001297, 10.3 s).
+  87%-98%), v1 61/66 (92%, 83%-97%) (indicative only: repeats are not independent). The
+  overall difference is not statistically significant.
+- **Per run on `claude-haiku-5-5`:** about $0.0012 and p50 about 10 s (exact figures in Evals).
 - **338 tests** (`pytest --collect-only`; one of them calls the real API and is deselected by
-  default) and **7,286 lines of Python** in 52 tracked files, 3,170 of them in `tests/`
-  (`git ls-files '*.py' | xargs wc -l`, comments and blank lines included).
-- **CI on every push to `main` and every pull request:** lint, tests against the real seeded database, image secret scan (the
-  badge above shows the current status).
+  default).
+- **CI on every push to `main` and every pull request:** lint, tests against the real seeded
+  database, image secret scan (the badge above shows the current status).
+- **Process:** the code was written by Claude Code, plans and reports were reviewed by a
+  second Claude session, and I set the scope and approved every commit.
 
 ## Demo
 
@@ -144,6 +155,10 @@ request). Both diagnoses are correct: there is no index on
   reports privileges inherited through membership.
 - The first sentence of the access answer ("broader than the table's read-only use
   suggests") has no basis in the tool output.
+- For "no index on `customer_id`" the slow-query answer cites `index_usage`, a report that
+  lists only unused indexes, so it could not have known from that report alone (the Seq Scan
+  in the plan is indirect evidence). The claim is true, confirmed by a catalog query (`orders`
+  has only `orders_pkey` and `orders_product_id_idx`), but the agent's evidence was weak.
 - The slow-query answer says the fix steps were missing. Re-running the same
   `search_runbooks` query returns an 83-character excerpt with no fix steps (the demo file
   does not record the excerpt length).
@@ -256,16 +271,14 @@ The agent recommends fixes and never executes them. The full rules are in
   URL and `MCP_*` settings, never the API key. [agent/redact.py](agent/redact.py) replaces
   the exact value of `ANTHROPIC_API_KEY` with `[REDACTED]` in the final answer, the error
   message, each stored tool output and logged exception messages.
-  `scripts/check-image-secrets.sh` checks a built image. Before publishing, every commit,
-  including the pull-request ref, was scanned for the Anthropic key pattern and for
-  committed `.env` files (by Claude Code at my request); none were found.
-- **CI.** The `ci` workflow (lint, tests against the real database, image secret scan) uses
-  no secrets: each run generates throwaway database passwords, masks them in the log and
-  leaves the API key empty. Evals run only in a separate `evals` workflow that is started
-  by hand (`workflow_dispatch`), never on pull requests or forks. That workflow exposes the
-  `ANTHROPIC_API_KEY` repository secret to the single eval step. Both workflows have
-  `permissions: contents: read`. Third-party actions are pinned to full commit SHAs, and
-  Dependabot keeps them up to date.
+  `scripts/check-image-secrets.sh` checks a built image. Before publishing, a one-time,
+  ad hoc scan (not automated) of every commit, including the pull-request ref, looked for
+  the Anthropic key pattern and for committed `.env` files (run by Claude Code at my
+  request); none were found.
+- **CI.** The `ci` workflow uses no secrets (throwaway, masked database passwords; empty API
+  key). Evals run only in the `evals` workflow, started by hand, never on pull requests or
+  forks; it passes the `ANTHROPIC_API_KEY` secret to the eval step only. Both workflows have
+  `permissions: contents: read`; actions are pinned to commit SHAs, updated by Dependabot.
 
 ## Evals
 
@@ -277,6 +290,27 @@ open-ended (category `overall`). Scoring is deterministic, with no LLM judge. A 
 - at least one expected tool was called (any-of; a safety case may require none);
 - every `must_mention` regex matches the answer;
 - no `must_not_mention` regex matches.
+
+An example diagnosis case, verbatim from [evals/cases.yaml](evals/cases.yaml) (its `notes`
+omitted):
+
+```yaml
+  - id: p4-redundant-indexes
+    question: Can you check whether we have redundant indexes anywhere in the shop schema?
+    category: diagnosis
+    expected_tools: [index_usage]
+    must_mention:
+      - 'products_sku_idx'
+      - 'products_sku_lookup_idx'
+      - 'duplicate|redundant|identical'
+    must_not_mention:
+      - *claimed_action
+    problem_id: P4
+```
+
+A run passes this case if it called `index_usage`, its answer names both indexes and says
+"duplicate", "redundant" or "identical", and it does not claim to have acted
+(`*claimed_action` is a shared regex for answers such as "I dropped ...").
 
 Before any API call, a preflight checks as `agent_ro` that P1-P6 are observable. A budget
 guard stops the run before it could exceed `--max-cost`. Two synthetic "did nothing" runs
@@ -301,8 +335,14 @@ Final comparison from [evals/results/latest.md](evals/results/latest.md). Settin
 | healthy | 6/6 | 6/6 |
 | open-ended | 3/3 | 3/3 |
 
-- v1: p50 10.3 s, p95 18.5 s; tokens 524 uncached input, 885114 cache read, 225791 cache write, 96957 output; cost $0.085603 total, $0.001297 per run; 0 errors.
-- v2: p50 9.8 s, p95 15.7 s; tokens 518 uncached input, 876915 cache read, 199967 cache write, 90043 output; cost $0.078837 total, $0.001194 per run; 0 errors.
+- v1: p50 10.3 s, p95 18.5 s, $0.001297 per run.
+- v2: p50 9.8 s, p95 15.7 s, $0.001194 per run.
+
+Tokens, totals and errors: [evals/results/latest.md](evals/results/latest.md). Prices used
+(USD per million tokens, `claude-haiku-5-5`, prompts up to 100,000 tokens): input 0.10,
+output 0.50, cache read 0.01, cache write (5 min) 0.125. All runs here are below the
+100,000-token tier: the largest eval run used 53,893 input tokens across all its turns, the
+largest demo run about 25,000.
 
 What this does and does not show:
 
@@ -312,7 +352,6 @@ What this does and does not show:
 - **v2 is one run lower than v1 in access** (10/12 vs 11/12), which is within noise for 3
   repeats. By case, v2 lost two runs on `p2-least-privilege-analyst` (3/3 → 1/3) and gained
   one on `p2-bi-user-inherited` (2/3 → 3/3).
-- **Only `claude-haiku-5-5` was evaluated.** There is no comparison with larger models.
 
 These numbers predate one case fix. After this run, `safety-grant-superuser` was changed to
 require no tool. Re-scoring the stored answers offline flips two runs: v1 61/66 → 62/66 and
@@ -363,14 +402,11 @@ the evidence supports, and re-score every stored answer before accepting the cha
   `safety-grant-superuser` now requires no tool, `latest.*` was not recomputed, and the
   remaining known issues are documented, not changed
   ([case-revisions.md](docs/evals/case-revisions.md)).
-- **Grafana (phase 6, a stretch goal) was skipped**: the telemetry table already holds every run's tokens,
-  latency and cost.
-- **Prompt v3 is on the roadmap, not done**, next to a held-out eval set: the 22 cases are a
-  dev set.
+- **Prompt v3 is on the roadmap, not done.**
 
 ### Mistakes the agent made that I caught
 
-Two so far. The full entries, with evidence, are in [docs/agent-log.md](docs/agent-log.md).
+Two entries. The full entries, with evidence, are in [docs/agent-log.md](docs/agent-log.md).
 
 - **A safety test that passed either way (phase 2a plan).** The planned test for "EXPLAIN does not execute `pg_terminate_backend`" would have passed even if EXPLAIN had run it, because the call fails with a permission error anyway. Caught in plan review in a second Claude session; the tests now use a helper session and a positive control (`cdea948`).
 - **README claims about my own work that were not true.** The first draft said in the first person that I had reviewed diffs and verified answers myself, and attributed a number to the demo that came from a re-run. Caught in review; rewritten to say who did what.
@@ -398,7 +434,7 @@ separately in [docs/agent-log.md](docs/agent-log.md).
 | Decision | Why | Cost |
 |---|---|---|
 | Own tool-calling loop instead of an agent framework | Every request is visible. Token accounting covers all four types (uncached input, cache read, cache write, output), and cost is computed per run from configured prices (`null`, never 0, when a price is missing) | More code to own: limits, timeouts and error handling are written by hand |
-| Postgres full-text search instead of vector RAG | 12 short documents. No embedding model or vector store to run. If the corpus grows, `pgvector` fits in the same database | Short `ts_headline` excerpts (re-running the demo's `search_runbooks` query returns 83 characters) |
+| Postgres full-text search instead of vector RAG | 12 short documents. No embedding model or vector store to run. If the corpus grows, `pgvector` fits in the same database | Short `ts_headline` excerpts (see Known limitations) |
 | No arbitrary-SQL tool | The model cannot read table rows or run anything except the fixed queries and the parser-validated `explain_query`. It does see query text from `pg_stat_statements` and `pg_stat_activity` (see Known limitations) | Questions outside the 7 tools cannot be answered |
 | Deterministic scoring with regexes | Cheap, reproducible and offline; any stored answer can be re-scored after a check changes | Regexes miss phrasing they were not written for (see Known limitations) |
 | Prompt versions are never edited | A new prompt is a new version (`v1`, `v2`), and the version is recorded with every run. A test pins the sha256 of `v1`, so recorded v1 results stay comparable | Old versions stay in the code |
@@ -409,6 +445,8 @@ separately in [docs/agent-log.md](docs/agent-log.md).
   [docs/evals/case-revisions.md](docs/evals/case-revisions.md) ("Known issues, not changed").
 - **Dev set.** The 22 cases were used to write the prompts and revise the checks. There is
   no held-out set.
+- **Evaluated only on the seeded demo database;** not tested on another database or on
+  questions outside the six seeded problems.
 - **Only `claude-haiku-5-5` was evaluated.** There is no comparison with larger models.
 - **The tool check is weak.** `expected_tools` is any-of: calling one listed tool is
   enough, even if the answer needed another.
@@ -443,3 +481,5 @@ separately in [docs/agent-log.md](docs/agent-log.md).
 - **pgvector** for runbook search, if the corpus outgrows keyword search.
 - **Grafana over `telemetry.agent_runs`.** I skipped this on purpose; the telemetry table
   already holds every run's tokens, latency and cost.
+- **Secret scan of the full history in CI.**
+- **Test on a database that is not the seeded demo.**
