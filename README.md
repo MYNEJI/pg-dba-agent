@@ -483,3 +483,7 @@ separately in [docs/agent-log.md](docs/agent-log.md).
   already holds every run's tokens, latency and cost.
 - **Secret scan of the full history in CI.**
 - **Test on a database that is not the seeded demo.**
+
+## License
+
+MIT, see [LICENSE](LICENSE).
